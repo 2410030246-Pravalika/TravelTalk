@@ -134,6 +134,28 @@ npm run lint
 npm run build
 ```
 
-For production, build the frontend with `npm run build` and deploy the static
-`dist/` assets alongside the FastAPI service, configuring the frontend host to
-forward `/api` requests to the backend.
+## Deploy on Vercel
+
+The root `vercel.json` configures one Vercel project with an `app` Vite
+frontend and a `backend` FastAPI service. Requests under `/api/` are routed to
+FastAPI; all other paths are routed to the frontend. The frontend calls the
+backend through same-origin `/api/...` URLs, so no service binding is needed.
+
+Configure these environment variables for the backend service in Vercel:
+
+- `DATABASE_URL`: a reachable MySQL connection URL, including
+  `?charset=utf8mb4`
+- `JWT_SECRET`: a unique random secret of at least 32 characters
+- `GEMINI_API_KEY`: required for Gemini-powered translation, phrasebook
+  completion, voice, and OCR
+- `FRONTEND_URL`: the deployed Vercel URL, used for password-reset links
+- `APP_ENVIRONMENT=production`
+- `COOKIE_SECURE=true`
+- `CORS_ORIGINS`: include the deployed frontend origin if making cross-origin
+  requests outside the same-origin rewrite
+- SMTP settings if password-reset email delivery is required
+
+Do not configure `GEMINI_API_KEY`, database credentials, or signing secrets as
+frontend build variables. Apply Alembic migrations to the production database
+before using the deployed API. Vercel services do not provision the MySQL
+database for this project.
