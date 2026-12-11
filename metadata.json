@@ -1,0 +1,6 @@
+{
+  "name": "TravelTalk",
+  "description": "Every language. Every journey. A multilingual travel communication platform for text translation, voice conversations, sign scanning, and curated travel phrases.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

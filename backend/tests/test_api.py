@@ -1,0 +1,637 @@
+import unittest
+import os
+import base64
+from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, delete
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+os.environ.setdefault("JWT_SECRET", "test-only-secret-that-is-long-enough-123456")
+
+from app.main import app
+from app.db import Base, get_db
+from app.models import PasswordReset, PasswordResetRateLimit, User, UserPreferences
+from app.security import hash_token
+
+
+class APIContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        cls.session_factory = sessionmaker(bind=cls.engine, expire_on_commit=False)
+        Base.metadata.create_all(cls.engine)
+
+        def override_get_db():
+            db = cls.session_factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+
+    @classmethod
+    def tearDownClass(cls):
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(cls.engine)
+        cls.engine.dispose()
+
+    def setUp(self):
+        with self.session_factory() as db:
+            for table in reversed(Base.metadata.sorted_tables):
+                db.execute(delete(table))
+            db.commit()
+        self.client = TestClient(app, client=("127.0.0.1", 50000))
+
+    def register(self, email="traveler@example.com"):
+        return self.client.post(
+            "/api/auth/register",
+            json={
+                "fullName": "Test Traveler",
+                "email": email,
+                "password": "TravelTalk123",
+                "confirmPassword": "TravelTalk123",
+                "acceptedTerms": True,
+            },
+        )
+
+    def test_health_endpoint(self):
+        response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_phrasebook_is_public_and_returns_contract_shape(self):
+        response = self.client.get("/api/phrases", params={"targetLang": "English"})
+        self.assertEqual(response.status_code, 200)
+        phrases = response.json()["phrases"]
+        self.assertTrue(phrases)
+        self.assertEqual(
+            set(phrases[0]),
+            {"id", "category", "sourceLang", "targetLang", "originalPhrase", "translation", "pronunciation"},
+        )
+
+    def test_phrasebook_translates_all_missing_categories_in_one_batch_and_caches_results(self):
+        def translated_batch(originals, _target_language):
+            return [
+                {
+                    "original": original,
+                    "translation": f"Translated: {original}",
+                    "pronunciation": "",
+                }
+                for original in originals
+            ]
+
+        with patch("app.routers.library.translate_phrase_batch", side_effect=translated_batch) as translate:
+            response = self.client.get("/api/phrases", params={"targetLang": "Gujarati"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(response.json()["phrases"]), 36)
+            self.assertEqual(translate.call_count, 1)
+
+            cached_response = self.client.get("/api/phrases", params={"targetLang": "Gujarati"})
+            self.assertEqual(cached_response.status_code, 200, cached_response.text)
+            self.assertEqual(len(cached_response.json()["phrases"]), 36)
+            self.assertEqual(translate.call_count, 1)
+
+    def test_phrase_categories_are_public(self):
+        response = self.client.get("/api/phrases/categories")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["categories"][0], "All")
+
+    def test_user_data_requires_authentication(self):
+        for path in ("/api/auth/me", "/api/saved", "/api/history", "/api/preferences"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 401)
+                self.assertIn("error", response.json())
+
+    def test_forgot_password_emails_reset_token_and_token_resets_password(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.smtp_host", "smtp.example.com"),
+            patch("app.config.settings.smtp_username", "mailer@example.com"),
+            patch("app.config.settings.smtp_password", "test-password"),
+            patch("app.routers.auth.send_password_reset_email") as send_email,
+        ):
+            response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+            unregistered_response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "unknown@example.com"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(unregistered_response.status_code, 200)
+        self.assertEqual(response.json(), unregistered_response.json())
+        self.assertIn("instructions will be sent if email delivery succeeds", response.json()["message"])
+        self.assertNotIn("resetUrl", response.json())
+        send_email.assert_called_once()
+        recipient, token = send_email.call_args.args
+        self.assertEqual(recipient, "traveler@example.com")
+        with self.session_factory() as db:
+            reset_record = db.query(PasswordReset).one()
+            self.assertEqual(reset_record.token_hash, hash_token(token))
+            self.assertNotEqual(reset_record.token_hash, token)
+            expiry = reset_record.expires_at
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            self.assertAlmostEqual(
+                (expiry - datetime.now(timezone.utc)).total_seconds(),
+                15 * 60,
+                delta=5,
+            )
+        reset = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": token,
+                "newPassword": "NewTravelTalk456",
+                "confirmPassword": "NewTravelTalk456",
+            },
+        )
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+        reused_token = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": token,
+                "newPassword": "AnotherTravelTalk789",
+                "confirmPassword": "AnotherTravelTalk789",
+            },
+        )
+        self.assertEqual(reused_token.status_code, 400)
+
+        old_password_login = self.client.post(
+            "/api/auth/login",
+            json={"email": "traveler@example.com", "password": "TravelTalk123"},
+        )
+        self.assertEqual(old_password_login.status_code, 401)
+        login = self.client.post(
+            "/api/auth/login",
+            json={
+                "email": "traveler@example.com",
+                "password": "NewTravelTalk456",
+                "rememberMe": False,
+            },
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+
+    def test_developer_reset_link_is_available_only_in_local_development(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.app_environment", "development"),
+            patch("app.config.settings.password_reset_debug_links", True),
+            patch("app.config.settings.frontend_url", "http://localhost:5173"),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+        ):
+            response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertIn("developer reset link", response.json()["message"])
+        reset_url = urlparse(response.json()["resetUrl"])
+        self.assertEqual(reset_url.path, "/reset-password")
+        self.assertEqual(reset_url.query, "")
+        token = parse_qs(reset_url.fragment)["token"][0]
+
+        reset = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": token,
+                "newPassword": "LocalTravelTalk789",
+                "confirmPassword": "LocalTravelTalk789",
+            },
+        )
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "traveler@example.com", "password": "LocalTravelTalk789"},
+            ).status_code,
+            200,
+        )
+
+    def test_password_reset_without_email_does_not_expose_links_or_claim_email_sent(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.app_environment", "production"),
+            patch("app.config.settings.password_reset_debug_links", True),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+            patch("app.routers.auth.send_password_reset_email") as send_email,
+        ):
+            response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("not configured", response.json()["message"])
+        self.assertNotIn("sent", response.json()["message"])
+        self.assertNotIn("resetUrl", response.json())
+        send_email.assert_not_called()
+        with self.session_factory() as db:
+            self.assertEqual(db.query(PasswordReset).count(), 0)
+
+    def test_password_reset_rate_limit_applies_to_email_and_client_ip(self):
+        with (
+            patch("app.config.settings.password_reset_rate_limit", 2),
+            patch("app.config.settings.password_reset_rate_window_minutes", 15),
+            patch("app.config.settings.app_environment", "production"),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+        ):
+            first = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+            second = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+            limited = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "another@example.com"},
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "900")
+        with self.session_factory() as db:
+            rate_keys = [row.key_hash for row in db.query(PasswordResetRateLimit).all()]
+        self.assertTrue(rate_keys)
+        self.assertTrue(all(len(key) == 64 for key in rate_keys))
+        self.assertNotIn("traveler@example.com", rate_keys)
+
+    def test_invalid_reset_token_is_rejected_without_authentication(self):
+        response = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": "not-a-valid-reset-token",
+                "newPassword": "SafeTravelTalk789",
+                "confirmPassword": "SafeTravelTalk789",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("invalid or has expired", response.json()["error"])
+
+    def test_reset_password_rejects_weak_passwords(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.app_environment", "development"),
+            patch("app.config.settings.password_reset_debug_links", True),
+            patch("app.config.settings.frontend_url", "http://localhost:5173"),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+        ):
+            request = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+        token = parse_qs(urlparse(request.json()["resetUrl"]).fragment)["token"][0]
+        reset = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": token,
+                "newPassword": "12345678",
+                "confirmPassword": "12345678",
+            },
+        )
+        self.assertEqual(reset.status_code, 400)
+        self.assertIn("letters and numbers", reset.json()["error"])
+
+    def test_developer_reset_link_is_not_available_to_remote_clients(self):
+        self.assertEqual(self.register().status_code, 201)
+        remote_client = TestClient(app, client=("203.0.113.10", 50000))
+        with (
+            patch("app.config.settings.app_environment", "development"),
+            patch("app.config.settings.password_reset_debug_links", True),
+            patch("app.config.settings.frontend_url", "http://localhost:5173"),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+        ):
+            response = remote_client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+            forwarded_request = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+                headers={"Origin": "https://traveltalk.example.com"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("resetUrl", response.json())
+        self.assertIn("unavailable", response.json()["message"])
+        self.assertNotIn("resetUrl", forwarded_request.json())
+
+    def test_expired_reset_token_cannot_change_the_password(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.app_environment", "development"),
+            patch("app.config.settings.password_reset_debug_links", True),
+            patch("app.config.settings.frontend_url", "http://localhost:5173"),
+            patch("app.config.settings.smtp_host", None),
+            patch("app.config.settings.smtp_username", None),
+            patch("app.config.settings.smtp_password", None),
+        ):
+            response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+        token = parse_qs(urlparse(response.json()["resetUrl"]).fragment)["token"][0]
+        with self.session_factory() as db:
+            reset_record = db.query(PasswordReset).one()
+            reset_record.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            db.commit()
+
+        reset = self.client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": token,
+                "newPassword": "ExpiredTravelTalk789",
+                "confirmPassword": "ExpiredTravelTalk789",
+            },
+        )
+        self.assertEqual(reset.status_code, 400)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "traveler@example.com", "password": "TravelTalk123"},
+            ).status_code,
+            200,
+        )
+
+    def test_forgot_password_delivery_failure_is_logged_without_account_disclosure(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.config.settings.smtp_host", "smtp.example.com"),
+            patch("app.config.settings.smtp_username", "mailer@example.com"),
+            patch("app.config.settings.smtp_password", "test-password"),
+            patch(
+                "app.routers.auth.send_password_reset_email",
+                side_effect=RuntimeError("SMTP connection failed"),
+            ),
+            self.assertLogs("app.routers.auth", level="ERROR") as delivery_logs,
+        ):
+            response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "traveler@example.com"},
+            )
+            unknown_response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "unknown@example.com"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(unknown_response.status_code, 200)
+        self.assertEqual(response.json(), unknown_response.json())
+        self.assertIn("email delivery succeeds", response.json()["message"])
+        self.assertEqual(delivery_logs.output, ["ERROR:app.routers.auth:Password reset email delivery failed."])
+        with self.session_factory() as db:
+            self.assertTrue(db.query(PasswordReset).one().used)
+
+    def test_tts_caches_audio_larger_than_mysql_text_limit(self):
+        self.assertEqual(self.register().status_code, 201)
+        audio_base64 = base64.b64encode(b"a" * 50_000).decode("ascii")
+        self.assertGreater(len(audio_base64), 65_535)
+        with patch(
+            "app.routers.translation.synthesize_speech",
+            return_value=(audio_base64, "audio/wav"),
+        ) as synthesize:
+            response = self.client.post(
+                "/api/tts",
+                json={"text": "నమస్కారం", "language": "Telugu"},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["audioBase64"], audio_base64)
+
+            cached_response = self.client.post(
+                "/api/tts",
+                json={"text": "నమస్కారం", "language": "Telugu"},
+            )
+            self.assertEqual(cached_response.status_code, 200, cached_response.text)
+            self.assertEqual(cached_response.json()["audioBase64"], audio_base64)
+            synthesize.assert_called_once()
+
+    def test_preferred_language_is_optional_until_selected_and_persists(self):
+        registration = self.register()
+        self.assertEqual(registration.status_code, 201, registration.text)
+        self.assertIsNone(registration.json()["user"]["preferredLanguage"])
+
+        selection = self.client.patch(
+            "/api/profile",
+            json={"preferredLanguage": "hi", "preferredSourceLang": "English"},
+        )
+        self.assertEqual(selection.status_code, 200, selection.text)
+        self.assertEqual(selection.json()["user"]["preferredLanguage"], "hi")
+        self.assertEqual(selection.json()["user"]["preferredTargetLang"], "Hindi")
+        self.assertEqual(self.client.get("/api/auth/me").json()["user"]["preferredLanguage"], "hi")
+        self.assertEqual(
+            self.client.get("/api/preferences").json()["preferredLanguage"],
+            "hi",
+        )
+
+        invalid_selection = self.client.patch(
+            "/api/profile",
+            json={"preferredLanguage": "invalid"},
+        )
+        self.assertEqual(invalid_selection.status_code, 400)
+
+    def test_preferred_target_language_updates_saved_language_code(self):
+        self.assertEqual(self.register().status_code, 201)
+        response = self.client.put(
+            "/api/preferences",
+            json={"preferredTargetLang": "Telugu"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["preferredLanguage"], "te")
+        self.assertEqual(response.json()["preferredTargetLang"], "Telugu")
+
+    def test_preferred_language_is_returned_after_relogin(self):
+        self.assertEqual(self.register().status_code, 201)
+        selection = self.client.patch(
+            "/api/profile",
+            json={"preferredLanguage": "te"},
+        )
+        self.assertEqual(selection.status_code, 200, selection.text)
+
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "traveler@example.com", "password": "TravelTalk123", "rememberMe": False},
+        )
+
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["user"]["preferredLanguage"], "te")
+        self.assertEqual(login.json()["user"]["preferredTargetLang"], "Telugu")
+
+    def test_image_scan_uses_detected_language_not_selected_hint(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch(
+            "app.routers.translation.scan_image",
+            return_value={
+                "extractedText": "病院はどこですか",
+                "detectedLanguage": "Japanese",
+                "translatedText": "Where is the hospital?",
+                "items": [],
+            },
+        ):
+            response = self.client.post(
+                "/api/scan/ocr-translate",
+                data={"sourceLang": "English", "targetLang": "Telugu"},
+                files={"image": ("sign.jpg", b"\xff\xd8\xfftest", "image/jpeg")},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["detectedLanguage"], "Japanese")
+        self.assertEqual(response.json()["sourceLang"], "Japanese")
+
+    def test_image_scan_rejects_translation_without_readable_source_text(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch(
+            "app.routers.translation.scan_image",
+            return_value={
+                "extractedText": "",
+                "detectedLanguage": "English",
+                "translatedText": "hallucinated translation",
+                "items": [],
+            },
+        ):
+            response = self.client.post(
+                "/api/scan/ocr-translate",
+                data={"sourceLang": "English", "targetLang": "Telugu"},
+                files={"image": ("sign.jpg", b"\xff\xd8\xfftest", "image/jpeg")},
+            )
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("No readable text", response.json()["error"])
+
+    def test_registration_duplicate_login_cookie_session_and_logout(self):
+        registered = self.register()
+        self.assertEqual(registered.status_code, 201, registered.text)
+        user = registered.json()["user"]
+        self.assertNotIn("password", user)
+        self.assertTrue(self.client.get("/api/auth/me").json()["user"]["email"].endswith("@example.com"))
+
+        duplicate = self.register()
+        self.assertEqual(duplicate.status_code, 409)
+
+        self.client.post("/api/auth/logout")
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "traveler@example.com", "password": "TravelTalk123", "rememberMe": False},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
+
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_user_history_saved_records_preferences_and_isolation(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch(
+            "app.routers.translation.translate_text",
+            return_value={
+                "translatedText": "స్టేషన్ ఎక్కడ ఉంది?",
+                "detectedLanguage": "English",
+                "transliteration": "",
+                "culturalTip": "",
+            },
+        ):
+            history = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Where is the station?",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                },
+            )
+        self.assertEqual(history.status_code, 200, history.text)
+        self.assertEqual(self.client.get("/api/history").json()["items"][0]["originalText"], "Where is the station?")
+
+        saved = self.client.post(
+            "/api/saved",
+            json={
+                "originalText": "Where is the station?",
+                "translatedText": "స్టేషన్ ఎక్కడ ఉంది?",
+                "sourceLang": "English",
+                "targetLang": "Telugu",
+            },
+        )
+        self.assertEqual(saved.status_code, 201, saved.text)
+        duplicate_saved = self.client.post(
+            "/api/saved",
+            json={
+                "originalText": "Where is the station?",
+                "translatedText": "స్టేషన్ ఎక్కడ ఉంది?",
+                "sourceLang": "English",
+                "targetLang": "Telugu",
+            },
+        )
+        self.assertEqual(duplicate_saved.status_code, 200)
+        self.assertEqual(len(self.client.get("/api/saved").json()["items"]), 1)
+
+        preferences = self.client.put(
+            "/api/preferences",
+            json={"preferredSourceLang": "Hindi", "preferredTargetLang": "Tamil"},
+        )
+        self.assertEqual(preferences.status_code, 200, preferences.text)
+        self.assertEqual(preferences.json()["preferredTargetLang"], "Tamil")
+        with self.session_factory() as db:
+            user = db.query(User).filter_by(email="traveler@example.com").one()
+            pref = db.query(UserPreferences).filter_by(user_id=user.id).one()
+            self.assertEqual(pref.preferred_target_language, "Tamil")
+
+        self.client.post("/api/auth/logout")
+        relogin = self.client.post(
+            "/api/auth/login",
+            json={"email": "traveler@example.com", "password": "TravelTalk123", "rememberMe": True},
+        )
+        self.assertEqual(relogin.status_code, 200, relogin.text)
+        self.assertEqual(len(self.client.get("/api/history").json()["items"]), 1)
+        self.assertEqual(len(self.client.get("/api/saved").json()["items"]), 1)
+        self.assertEqual(
+            self.client.get("/api/preferences").json()["preferredTargetLang"],
+            "Tamil",
+        )
+
+        other_client = TestClient(app)
+        second_user = other_client.post(
+            "/api/auth/register",
+            json={
+                "fullName": "Other Traveler",
+                "email": "other@example.com",
+                "password": "TravelTalk123",
+                "confirmPassword": "TravelTalk123",
+                "acceptedTerms": True,
+            },
+        )
+        self.assertEqual(second_user.status_code, 201, second_user.text)
+        self.assertEqual(other_client.get("/api/history").json()["items"], [])
+        self.assertEqual(other_client.get("/api/saved").json()["items"], [])
+        self.assertEqual(other_client.delete(f"/api/saved/{saved.json()['id']}").status_code, 404)
+        self.assertEqual(other_client.delete(f"/api/history/{history.json()['id']}").status_code, 404)
+        other_client.close()
+
+        saved_id = saved.json()["id"]
+        self.assertEqual(self.client.delete(f"/api/saved/{saved_id}").status_code, 200)
+        history_id = self.client.get("/api/history").json()["items"][0]["id"]
+        self.assertEqual(self.client.delete(f"/api/history/{history_id}").status_code, 200)
+        self.assertEqual(self.client.get("/api/history").json()["items"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

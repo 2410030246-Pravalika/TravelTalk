@@ -1,0 +1,56 @@
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.config import settings
+from app.routers import auth, library, profile, translation
+
+app = FastAPI(title="TravelTalk API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def set_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(_request: Request, exc: StarletteHTTPException):
+    detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
+    return JSONResponse(status_code=exc.status_code, content={"error": detail}, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    details = exc.errors()
+    message = details[0].get("msg", "Invalid request.") if details else "Invalid request."
+    if message.startswith("Value error, "):
+        message = message.removeprefix("Value error, ")
+    return JSONResponse(status_code=422, content={"error": message})
+
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(_request: Request, _exc: Exception):
+    return JSONResponse(status_code=500, content={"error": "An unexpected server error occurred."})
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+app.include_router(auth.router)
+app.include_router(profile.router)
+app.include_router(library.router)
+app.include_router(translation.router)

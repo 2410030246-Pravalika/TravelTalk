@@ -1,0 +1,229 @@
+import base64
+import json
+import re
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from google import genai
+
+from app.config import settings
+from app.constants import SUPPORTED_LANGUAGES
+
+LATIN_TARGET_LANGS = {"English", "French", "Spanish", "German", "Portuguese"}
+
+
+def _client() -> "genai.Client":
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+    from google import genai
+
+    return genai.Client(api_key=settings.gemini_api_key)
+
+
+def _genai_types():
+    from google.genai import types
+
+    return types
+
+
+def _json_text(text: str | None) -> dict | list:
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    return json.loads(cleaned) if cleaned else {}
+
+
+def _generate(contents, response_mime_type: str = "application/json"):
+    client = _client()
+    types = _genai_types()
+    last_error = None
+    for model in (settings.gemini_primary_model, settings.gemini_fallback_model):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(response_mime_type=response_mime_type),
+            )
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(str(last_error or "AI request failed."))
+
+
+def translate_text(text: str, source_lang: str, target_lang: str, context: str = "") -> dict:
+    translit_rule = (
+        f"Because {target_lang} uses Latin script, transliteration must be empty."
+        if target_lang in LATIN_TARGET_LANGS
+        else f"Give a Romanized pronunciation guide for the {target_lang} translation only."
+    )
+    prompt = (
+        f"Translate the entire input naturally into {target_lang}. "
+        f"Source language: {source_lang}. {translit_rule} "
+        "Translate every sentence including mixed-language words, and never omit clauses. "
+        "Return JSON with translatedText, detectedLanguage, transliteration, culturalTip. "
+        f"Travel context: {context or 'Travel communication'}.\nInput:\n{text}"
+    )
+    result = _json_text(_generate(prompt).text)
+    if not isinstance(result, dict) or not str(result.get("translatedText", "")).strip():
+        raise RuntimeError("Translation service returned an empty result. Please try again.")
+    result.setdefault("detectedLanguage", source_lang if source_lang != "Auto-detect" else "Detected")
+    result.setdefault("transliteration", "")
+    result.setdefault("culturalTip", "")
+    if target_lang in LATIN_TARGET_LANGS:
+        result["transliteration"] = ""
+    return result
+
+
+def translate_phrase_batch(phrases: list[str], target_lang: str) -> list[dict]:
+    numbered = "\n".join(f"{i + 1}. {phrase}" for i, phrase in enumerate(phrases))
+    prompt = (
+        f"Translate these English travel phrases into natural, polite {target_lang}. "
+        "Give a Romanized pronunciation for non-Latin scripts. Return a JSON array with "
+        "objects {original, translation, pronunciation} in the same order.\n" + numbered
+    )
+    result = _json_text(_generate(prompt).text)
+    return result if isinstance(result, list) else []
+
+
+def _detected_image_language(extracted_text: str, reported_language: str, source_hint: str) -> str:
+    if re.search(r"[\u3040-\u30ff]", extracted_text):
+        return "Japanese"
+
+    normalized = re.split(r"[\(\[]", reported_language.strip(), maxsplit=1)[0].strip().casefold()
+    language = next((name for name in SUPPORTED_LANGUAGES if name.casefold() == normalized), None)
+    if language:
+        return language
+    return source_hint if source_hint in SUPPORTED_LANGUAGES else "Unknown"
+
+
+def scan_image(image: bytes, mime_type: str, source_lang: str, target_lang: str) -> dict:
+    source_hint = (
+        "No source language hint; identify the language from the image."
+        if source_lang == "Auto-detect"
+        else f"The user selected {source_lang} as a source-language hint; verify it against the image and do not assume it is correct."
+    )
+    prompt = (
+        "Inspect the image itself and identify the language of the main real-world sign, menu, or document. "
+        f"{source_hint} The detected language must describe the extracted content, not a watermark or interface. "
+        "Extract only text that is legible in the main photographed subject. Ignore stock-photo watermarks, "
+        "photo credits, browser or camera UI, and unrelated logos; include a brand only when it is part of the "
+        "actual sign or document. Preserve the original script exactly. Do not guess missing or blurry text. "
+        "If the main text is not legible, return empty extractedText, translatedText, and items. "
+        f"Translate only the extracted text into {target_lang}. If bilingual, avoid duplicate translations. "
+        f"Set detectedLanguage to the canonical language name from this list: {', '.join(SUPPORTED_LANGUAGES)}, "
+        "or Unknown if it cannot be identified. Return JSON with extractedText, detectedLanguage, translatedText, "
+        "and items (array of {original, translated, note})."
+    )
+    types = _genai_types()
+    parts = [
+        types.Part.from_bytes(data=image, mime_type=mime_type),
+        types.Part.from_text(text=prompt),
+    ]
+    result = _json_text(_generate(parts).text)
+    if not isinstance(result, dict):
+        raise RuntimeError("Unable to extract and translate image text.")
+    extracted = str(result.get("extractedText", "")).strip()
+    items = result.get("items") if isinstance(result.get("items"), list) else []
+    detected = _detected_image_language(
+        extracted,
+        str(result.get("detectedLanguage") or ""),
+        source_lang,
+    )
+    if not extracted:
+        return {
+            "extractedText": "",
+            "detectedLanguage": detected,
+            "translatedText": "",
+            "items": [],
+        }
+
+    translated = str(result.get("translatedText", "")).strip()
+    if not translated and items:
+        translated = "\n".join(str(item.get("translated", "")) for item in items if isinstance(item, dict))
+    return {
+        "extractedText": extracted,
+        "detectedLanguage": detected,
+        "translatedText": translated or extracted,
+        "items": [
+            {
+                "original": str(item.get("original", "")),
+                "translated": str(item.get("translated", "")),
+                "note": str(item.get("note", "")),
+            }
+            for item in items if isinstance(item, dict)
+        ],
+    }
+
+
+def transcribe_audio(audio: bytes, mime_type: str, language: str | None = None) -> str:
+    types = _genai_types()
+    prompt = "Transcribe these spoken words accurately in the original language script. Return only the transcription."
+    if language:
+        prompt += f" The speaker is likely speaking {language}."
+    contents = [types.Part.from_bytes(data=audio, mime_type=mime_type), types.Part.from_text(text=prompt)]
+    try:
+        response = _client().models.generate_content(
+            model="gemini-3.5-transcribe",
+            contents=contents,
+            config=types.GenerateContentConfig(response_mime_type="text/plain"),
+        )
+    except Exception:
+        response = _generate(contents, response_mime_type="text/plain")
+    return (response.text or "").strip()
+
+
+def _split_text(text: str, max_len: int = 175) -> list[str]:
+    clean = re.sub(r"\s+", " ", text).strip()
+    chunks = []
+    while len(clean) > max_len:
+        split_at = max((clean.rfind(sep, 0, max_len) for sep in (". ", "! ", "? ", ", ", " ")), default=-1)
+        if split_at < max_len * 0.4:
+            split_at = max_len
+        chunks.append(clean[:split_at].strip())
+        clean = clean[split_at:].strip()
+    if clean:
+        chunks.append(clean)
+    return chunks
+
+
+def synthesize_speech(text: str, language: str) -> tuple[str, str]:
+    try:
+        types = _genai_types()
+        client = _client()
+        for model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=text,
+                    config=types.GenerateContentConfig(response_modalities=["AUDIO"]),
+                )
+                for candidate in response.candidates or []:
+                    for part in candidate.content.parts or []:
+                        if part.inline_data and part.inline_data.data:
+                            raw = part.inline_data.data
+                            audio = raw if isinstance(raw, bytes) else base64.b64decode(raw)
+                            return base64.b64encode(audio).decode("ascii"), part.inline_data.mime_type or "audio/wav"
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    lang_codes = {
+        "English": "en", "Telugu": "te", "Hindi": "hi", "Tamil": "ta", "Kannada": "kn",
+        "Malayalam": "ml", "Bengali": "bn", "Marathi": "mr", "Gujarati": "gu", "Punjabi": "pa",
+        "Urdu": "ur", "French": "fr", "Spanish": "es", "German": "de", "Japanese": "ja",
+        "Korean": "ko", "Chinese": "zh-CN", "Arabic": "ar", "Portuguese": "pt",
+    }
+    data = b""
+    for chunk in _split_text(text):
+        query = urllib.parse.urlencode({"ie": "UTF-8", "client": "tw-ob", "tl": lang_codes.get(language, "en"), "q": chunk})
+        request = urllib.request.Request(
+            f"https://translate.google.com/translate_tts?{query}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data += response.read()
+    if not data:
+        raise RuntimeError("Speech synthesis did not return audio data.")
+    return base64.b64encode(data).decode("ascii"), "audio/mpeg"
