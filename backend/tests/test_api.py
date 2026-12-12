@@ -1,7 +1,8 @@
+import asyncio
 import unittest
 import os
 import base64
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -13,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 os.environ.setdefault("JWT_SECRET", "test-only-secret-that-is-long-enough-123456")
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
-from app.main import app
+from app.main import app, unexpected_exception_handler
 from app.db import Base, get_db
 from app.models import PasswordReset, PasswordResetRateLimit, User, UserPreferences
 from app.security import hash_token
@@ -68,6 +69,23 @@ class APIContractTests(unittest.TestCase):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_unexpected_exceptions_are_logged_without_exposing_details_to_client(self):
+        secret_like_value = "mysql://dbuser:dbpassword@db.example.test/traveltalk"
+        request = Mock(method="POST", url=Mock(path="/api/auth/login"))
+
+        try:
+            raise RuntimeError(secret_like_value)
+        except RuntimeError as error:
+            with self.assertLogs("app.main", level="ERROR") as captured:
+                response = asyncio.run(unexpected_exception_handler(request, error))
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.body, b'{"error":"An unexpected server error occurred."}')
+        self.assertIn("Unhandled POST request to /api/auth/login (RuntimeError)", captured.output[0])
+        self.assertIn("Stack trace:", captured.output[0])
+        self.assertIn("raise RuntimeError", captured.output[0])
+        self.assertNotIn(secret_like_value, captured.output[0])
 
     def test_api_documentation_and_all_routes_use_api_prefix(self):
         docs_response = self.client.get("/api/docs")

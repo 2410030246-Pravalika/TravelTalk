@@ -1,3 +1,6 @@
+import logging
+import traceback
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,6 +9,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
 from app.routers import auth, library, profile, translation
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="TravelTalk API",
@@ -47,7 +52,14 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
 
 
 @app.exception_handler(Exception)
-async def unexpected_exception_handler(_request: Request, _exc: Exception):
+async def unexpected_exception_handler(request: Request, exc: Exception):
+    logger.error(
+        "Unhandled %s request to %s (%s)\nStack trace:\n%s",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+        "".join(traceback.format_tb(exc.__traceback__)),
+    )
     return JSONResponse(status_code=500, content={"error": "An unexpected server error occurred."})
 
 
