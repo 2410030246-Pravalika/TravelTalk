@@ -19,9 +19,22 @@
       }
     },
     {
-      "source": "/(.*)",
+      "source": "/assets/(.*)",
       "destination": {
         "service": "app"
+      }
+    },
+    {
+      "source": "/src/assets/(.*)",
+      "destination": {
+        "service": "app"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "app",
+        "path": "/index.html"
       }
     }
   ]

@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    database_url: str = "mysql+pymysql://traveltalk:change-me@127.0.0.1:3306/traveltalk"
+    database_url: str
     jwt_secret: str = Field(min_length=32)
     app_environment: Literal["development", "test", "production"] = "production"
     jwt_algorithm: str = "HS256"

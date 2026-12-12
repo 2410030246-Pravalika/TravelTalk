@@ -7,7 +7,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.config import settings
 from app.routers import auth, library, profile, translation
 
-app = FastAPI(title="TravelTalk API", version="1.0.0")
+app = FastAPI(
+    title="TravelTalk API",
+    version="1.0.0",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,

@@ -137,25 +137,35 @@ npm run build
 ## Deploy on Vercel
 
 The root `vercel.json` configures one Vercel project with an `app` Vite
-frontend and a `backend` FastAPI service. Requests under `/api/` are routed to
-FastAPI; all other paths are routed to the frontend. The frontend calls the
-backend through same-origin `/api/...` URLs, so no service binding is needed.
+frontend (the repository root) and a `backend` FastAPI service. Requests under
+`/api/` are routed to FastAPI. File paths are served by the Vite build, and all
+other paths resolve to its `index.html` for client-side routing. The frontend
+uses same-origin `/api/...` URLs, so no `VITE_API_URL` or service binding is
+needed.
 
-Configure these environment variables for the backend service in Vercel:
+Add these environment variables to the Vercel project before deploying and
+configure the Production environment. Add separate Preview values only if
+preview deployments should use a separate test database and credentials:
 
-- `DATABASE_URL`: a reachable MySQL connection URL, including
+- `DATABASE_URL`: required; a reachable MySQL connection URL, including
   `?charset=utf8mb4`
-- `JWT_SECRET`: a unique random secret of at least 32 characters
-- `GEMINI_API_KEY`: required for Gemini-powered translation, phrasebook
-  completion, voice, and OCR
-- `FRONTEND_URL`: the deployed Vercel URL, used for password-reset links
+- `JWT_SECRET`: required; a unique random secret of at least 32 characters
 - `APP_ENVIRONMENT=production`
 - `COOKIE_SECURE=true`
-- `CORS_ORIGINS`: include the deployed frontend origin if making cross-origin
-  requests outside the same-origin rewrite
-- SMTP settings if password-reset email delivery is required
+- `FRONTEND_URL`: the deployed Vercel origin, used for password-reset links
+
+Optional feature variables:
+
+- `GEMINI_API_KEY`: enables Gemini-powered translation, phrasebook completion,
+  voice, and OCR
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and optionally
+  `SMTP_FROM_EMAIL`: configure password-reset email delivery (`SMTP_PORT` is
+  normally `587`)
+- `CORS_ORIGINS`: only needed if the API is called from a different origin;
+  include the frontend origin in that case
 
 Do not configure `GEMINI_API_KEY`, database credentials, or signing secrets as
 frontend build variables. Apply Alembic migrations to the production database
 before using the deployed API. Vercel services do not provision the MySQL
-database for this project.
+database for this project. The API reads `DATABASE_URL` from the runtime
+environment and intentionally has no local database fallback.

@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("JWT_SECRET", "test-only-secret-that-is-long-enough-123456")
+os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 from app.main import app
 from app.db import Base, get_db
@@ -67,6 +68,15 @@ class APIContractTests(unittest.TestCase):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_api_documentation_and_all_routes_use_api_prefix(self):
+        docs_response = self.client.get("/api/docs")
+        self.assertEqual(docs_response.status_code, 200)
+        self.assertIn("text/html", docs_response.headers["content-type"])
+
+        schema_response = self.client.get("/api/openapi.json")
+        self.assertEqual(schema_response.status_code, 200)
+        self.assertTrue(all(path.startswith("/api/") for path in schema_response.json()["paths"]))
 
     def test_phrasebook_is_public_and_returns_contract_shape(self):
         response = self.client.get("/api/phrases", params={"targetLang": "English"})
