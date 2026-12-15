@@ -5,14 +5,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from app.config import settings
-from app.db import get_db
+from app.db import get_db, next_id
 from app.dependencies import get_current_user
-from app.models import AuthSession, PasswordReset, PasswordResetRateLimit, User, UserPreferences
+from app.models import User
 from app.schemas import (
     ForgotPasswordRequest,
     LoginRequest,
@@ -49,53 +48,79 @@ def _session_cookie(response: Response, token: str, expires_at: datetime, rememb
     )
 
 
-def _create_account(payload: RegisterRequest, response: Response, db: Session):
+def _create_account(payload: RegisterRequest, response: Response, db: Database):
     email = str(payload.email).strip().lower()
     full_name = payload.fullName.strip()
     if not 2 <= len(full_name) <= 80:
         raise HTTPException(status_code=400, detail="Please enter your full name (2–80 characters).")
-    existing = db.scalar(select(User.id).where(User.email == email))
+    existing = db.users.find_one({"email": email}, {"id": 1})
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
-    user = User(
-        full_name=full_name,
-        email=email,
-        password_hash=hash_password(payload.password),
-    )
-    db.add(user)
+    now = datetime.now(timezone.utc)
+    user = {
+        "id": next_id(db, "users"),
+        "full_name": full_name,
+        "email": email,
+        "password_hash": hash_password(payload.password),
+        "preferred_language": None,
+        "preferred_source_lang": "English",
+        "preferred_target_lang": "English",
+        "voice_rate": 1.0,
+        "voice_auto_play": True,
+        "created_at": now,
+        "updated_at": now,
+        "preferences": {
+            "preferred_source_language": "English",
+            "preferred_target_language": "English",
+            "voice_rate": 1.0,
+            "voice_auto_play": True,
+            "updated_at": now,
+        },
+    }
     try:
-        db.flush()
-        db.add(UserPreferences(user_id=user.id))
-        token, jti, expires_at = create_access_token(user.id, remember_me=True)
-        db.add(AuthSession(user_id=user.id, jti=jti, expires_at=expires_at))
-        db.commit()
-        db.refresh(user)
-    except IntegrityError:
-        db.rollback()
+        db.users.insert_one(user)
+    except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    token, jti, expires_at = create_access_token(user["id"], remember_me=True)
+    try:
+        db.sessions.insert_one({
+            "id": next_id(db, "sessions"),
+            "user_id": user["id"],
+            "jti": jti,
+            "expires_at": expires_at,
+            "created_at": now,
+        })
+    except Exception:
+        db.users.delete_one({"id": user["id"]})
+        raise
     _session_cookie(response, token, expires_at, True)
     return {"token": token, "user": serialize_user(user)}
 
 
 @router.post("/signup", status_code=status.HTTP_201_CREATED)
-def signup(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)):
+def signup(payload: RegisterRequest, response: Response, db: Database = Depends(get_db)):
     return _create_account(payload, response, db)
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)):
+def register(payload: RegisterRequest, response: Response, db: Database = Depends(get_db)):
     return _create_account(payload, response, db)
 
 
 @router.post("/login")
-def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)):
+def login(payload: LoginRequest, response: Response, db: Database = Depends(get_db)):
     email = str(payload.email).strip().lower()
-    user = db.scalar(select(User).where(User.email == email))
-    if not user or not verify_password(payload.password, user.password_hash):
+    user = db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
-    token, jti, expires_at = create_access_token(user.id, payload.rememberMe)
-    db.add(AuthSession(user_id=user.id, jti=jti, expires_at=expires_at))
-    db.commit()
+    token, jti, expires_at = create_access_token(user["id"], payload.rememberMe)
+    db.sessions.insert_one({
+        "id": next_id(db, "sessions"),
+        "user_id": user["id"],
+        "jti": jti,
+        "expires_at": expires_at,
+        "created_at": datetime.now(timezone.utc),
+    })
     _session_cookie(response, token, expires_at, payload.rememberMe)
     return {"token": token, "user": serialize_user(user)}
 
@@ -105,12 +130,11 @@ def logout(
     request: Request,
     response: Response,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     jti = getattr(request.state, "session_jti", None)
     if jti:
-        db.query(AuthSession).filter(AuthSession.jti == jti, AuthSession.user_id == user.id).delete()
-        db.commit()
+        db.sessions.delete_one({"jti": jti, "user_id": user["id"]})
     response.delete_cookie("traveltalk_token", path="/", secure=settings.cookie_secure, httponly=True, samesite="lax")
     return {"success": True}
 
@@ -120,7 +144,7 @@ def me(user: User = Depends(get_current_user)):
     return {"user": serialize_user(user)}
 
 
-def _record_password_reset_request(request: Request, email: str, db: Session) -> bool:
+def _record_password_reset_request(request: Request, email: str, db: Database) -> bool:
     now = datetime.now(timezone.utc)
     window_start = now - timedelta(minutes=settings.password_reset_rate_window_minutes)
     client_host = request.client.host if request.client else "unknown"
@@ -129,30 +153,25 @@ def _record_password_reset_request(request: Request, email: str, db: Session) ->
         _rate_limit_key_hash("ip", client_host),
     }
 
-    db.execute(
-        delete(PasswordResetRateLimit).where(PasswordResetRateLimit.created_at < window_start)
-    )
-    request_counts = db.execute(
-        select(
-            PasswordResetRateLimit.key_hash,
-            func.count(PasswordResetRateLimit.id),
-        )
-        .where(
-            PasswordResetRateLimit.key_hash.in_(key_hashes),
-            PasswordResetRateLimit.created_at >= window_start,
-        )
-        .group_by(PasswordResetRateLimit.key_hash)
-    ).all()
-    request_count = max((count for _, count in request_counts), default=0)
+    db.password_reset_rate_limits.delete_many({"created_at": {"$lt": window_start}})
+    request_counts = {}
+    for row in db.password_reset_rate_limits.find({
+        "key_hash": {"$in": list(key_hashes)},
+        "created_at": {"$gte": window_start},
+    }, {"key_hash": 1}):
+        request_counts[row["key_hash"]] = request_counts.get(row["key_hash"], 0) + 1
+    request_count = max(request_counts.values(), default=0)
     if request_count >= settings.password_reset_rate_limit:
-        db.commit()
         return False
 
-    db.add_all(
-        PasswordResetRateLimit(key_hash=key_hash, created_at=now)
+    db.password_reset_rate_limits.insert_many(
+        {
+            "id": next_id(db, "password_reset_rate_limits"),
+            "key_hash": key_hash,
+            "created_at": now,
+        }
         for key_hash in key_hashes
     )
-    db.commit()
     return True
 
 
@@ -160,7 +179,7 @@ def _record_password_reset_request(request: Request, email: str, db: Session) ->
 def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     email = str(payload.email).strip().lower()
     if not _record_password_reset_request(request, email, db):
@@ -185,26 +204,27 @@ def forgot_password(
             "message": "Password reset is unavailable because email delivery is not configured."
         }
 
-    user = db.scalar(select(User).where(User.email == email))
+    user = db.users.find_one({"email": email})
     if not user:
         return {"message": generic_message}
 
     raw_token = secrets.token_urlsafe(32)
-    reset = PasswordReset(
-        user_id=user.id,
-        token_hash=hash_token(raw_token),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
-    )
-    db.execute(delete(PasswordReset).where(PasswordReset.user_id == user.id))
-    db.add(reset)
-    db.commit()
+    reset = {
+        "id": next_id(db, "password_resets"),
+        "user_id": user["id"],
+        "token_hash": hash_token(raw_token),
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=15),
+        "used": False,
+        "created_at": datetime.now(timezone.utc),
+    }
+    db.password_resets.delete_many({"user_id": user["id"]})
+    db.password_resets.insert_one(reset)
 
     if email_delivery_configured:
         try:
             send_password_reset_email(email, raw_token)
         except RuntimeError:
-            reset.used = True
-            db.commit()
+            db.password_resets.update_one({"id": reset["id"]}, {"$set": {"used": True}})
             logger.error("Password reset email delivery failed.")
         return {"message": generic_message}
 
@@ -215,46 +235,31 @@ def forgot_password(
 
 
 @router.post("/reset-password")
-def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
+def reset_password(payload: ResetPasswordRequest, db: Database = Depends(get_db)):
     try:
         validate_password(payload.newPassword)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if payload.newPassword != payload.confirmPassword:
         raise HTTPException(status_code=400, detail="Passwords do not match.")
-    reset = db.scalar(
-        select(PasswordReset).where(
-            PasswordReset.token_hash == hash_token(payload.token.strip())
-        )
-    )
+    reset = db.password_resets.find_one({"token_hash": hash_token(payload.token.strip())})
     if not reset:
         raise HTTPException(status_code=400, detail="This password reset link is invalid or has expired.")
-    user = db.get(User, reset.user_id)
+    user = db.users.find_one({"id": reset["user_id"]})
     if not user:
         raise HTTPException(status_code=400, detail="This password reset link is invalid or has expired.")
 
     now = datetime.now(timezone.utc)
-    consumed = db.execute(
-        update(PasswordReset)
-        .where(
-            PasswordReset.id == reset.id,
-            PasswordReset.used.is_(False),
-            PasswordReset.expires_at > now,
-        )
-        .values(used=True)
-        .execution_options(synchronize_session=False)
+    consumed = db.password_resets.update_one(
+        {"id": reset["id"], "used": False, "expires_at": {"$gt": now}},
+        {"$set": {"used": True}},
     )
-    if consumed.rowcount != 1:
-        db.rollback()
+    if consumed.modified_count != 1:
         raise HTTPException(status_code=400, detail="This password reset link is invalid or has expired.")
 
-    user.password_hash = hash_password(payload.newPassword)
-    db.execute(
-        update(PasswordReset)
-        .where(PasswordReset.user_id == user.id, PasswordReset.used.is_(False))
-        .values(used=True)
-        .execution_options(synchronize_session=False)
+    db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(payload.newPassword)}})
+    db.password_resets.update_many(
+        {"user_id": user["id"], "used": False}, {"$set": {"used": True}}
     )
-    db.query(AuthSession).filter(AuthSession.user_id == user.id).delete()
-    db.commit()
+    db.sessions.delete_many({"user_id": user["id"]})
     return {"message": "Your password has been updated. Please sign in with your new password."}

@@ -1,39 +1,25 @@
 # TravelTalk
 
 TravelTalk keeps its existing React/Vite interface and uses a FastAPI backend with
-SQLAlchemy, Alembic, and MySQL for account and travel data.
+MongoDB for account and travel data.
 
 ## Requirements
 
 - Node.js and npm
 - Python 3.11 or newer
-- MySQL 8.0 or newer
+- MongoDB 7.0 or newer, locally or through MongoDB Atlas
+- MySQL 8.0 or newer only when importing existing MySQL data
 - A Gemini API key for AI translation, OCR, transcription, speech, and automatic
   phrasebook translations
 
-## Set up MySQL on macOS
+## Set up MongoDB on macOS
 
-Install and start MySQL with Homebrew:
-
-```sh
-brew install mysql
-brew services start mysql
-```
-
-Open the MySQL shell:
+Install and start MongoDB Community Edition with Homebrew:
 
 ```sh
-mysql -u root
-```
-
-Create a dedicated database and local application user:
-
-```sql
-CREATE DATABASE traveltalk CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'traveltalk'@'localhost' IDENTIFIED BY 'replace-with-a-strong-password';
-GRANT ALL PRIVILEGES ON traveltalk.* TO 'traveltalk'@'localhost';
-FLUSH PRIVILEGES;
-EXIT;
+brew tap mongodb/brew
+brew install mongodb-community@8.0
+brew services start mongodb-community@8.0
 ```
 
 ## Configure and install
@@ -47,13 +33,14 @@ backend/.venv/bin/python -m pip install -r backend/requirements.txt
 cp -n backend/.env.example backend/.env
 ```
 
-The backend reads configuration from `backend/.env`. Fill in `DATABASE_URL`
-with your MySQL username, password, host, port, and database name. Set
-`JWT_SECRET` to a newly generated secret. Keep all credentials in this file,
-not in frontend code.
+The backend reads configuration from `backend/.env`. Set `MONGODB_URI` to your
+local MongoDB or Atlas connection string and `MONGODB_DATABASE` to the database
+name. Set `JWT_SECRET` to a newly generated secret. Keep all credentials in
+this file, not in frontend code.
 
 ```dotenv
-DATABASE_URL=mysql+pymysql://traveltalk:replace-with-a-strong-password@127.0.0.1:3306/traveltalk?charset=utf8mb4
+MONGODB_URI=mongodb://localhost:27017
+MONGODB_DATABASE=traveltalk
 JWT_SECRET=<output-of-openssl-rand>
 ```
 
@@ -63,8 +50,8 @@ Generate a signing secret on macOS with:
 openssl rand -hex 32
 ```
 
-If the database password contains URL-reserved characters (such as `@`, `/`, or
-`:`), percent-encode those characters in `DATABASE_URL`.
+For MongoDB Atlas, use the connection string provided by Atlas and percent-encode
+URL-reserved characters in the username or password.
 
 The `.env` file is ignored by Git. Never put database credentials, JWT
 secrets, or Gemini keys in frontend code or commit them.
@@ -93,20 +80,25 @@ production. With neither SMTP nor the local developer option enabled, the page
 reports that password reset is unavailable instead of claiming an email was
 sent. Reset requests are limited to five per email address and client IP per
 15-minute window by default; `PASSWORD_RESET_RATE_LIMIT` and
-`PASSWORD_RESET_RATE_WINDOW_MINUTES` can adjust those limits. Apply pending
-schema updates with the Alembic command below and restart the API after changing
-settings.
+`PASSWORD_RESET_RATE_WINDOW_MINUTES` can adjust those limits. The API creates
+its required MongoDB indexes automatically when it first connects.
 
-## Create or update the database schema
+## Import existing MySQL data
 
-Run migrations from the project root:
+The importer reads the existing MySQL tables and writes to MongoDB while
+preserving numeric IDs. It embeds each user's one-to-one preferences in that
+user document. The MongoDB target must not already contain TravelTalk data.
+Keep the MySQL service and source URL available until the import is complete.
 
 ```sh
-backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
+MYSQL_SOURCE_URL='mysql+pymysql://user:password@localhost:3306/traveltalk?charset=utf8mb4' MONGODB_URI='mongodb://localhost:27017' PYTHONPATH=backend backend/.venv/bin/python backend/migrate_mysql_to_mongodb.py --dry-run
+MYSQL_SOURCE_URL='mysql+pymysql://user:password@localhost:3306/traveltalk?charset=utf8mb4' MONGODB_URI='mongodb://localhost:27017' PYTHONPATH=backend backend/.venv/bin/python backend/migrate_mysql_to_mongodb.py
 ```
 
-Alembic owns schema creation and updates. The app does not import the old SQLite
-database; the MySQL database starts with new accounts and data.
+The first command reports the source row counts without writing. Review those
+counts, then run the second command once. The importer refuses to write if the
+target collections are already populated. Do not remove the MySQL source until
+the imported records have been verified.
 
 ## Run locally
 
@@ -147,8 +139,8 @@ Add these environment variables to the Vercel project before deploying and
 configure the Production environment. Add separate Preview values only if
 preview deployments should use a separate test database and credentials:
 
-- `DATABASE_URL`: required; a reachable MySQL connection URL, including
-  `?charset=utf8mb4`
+- `MONGODB_URI`: required; a reachable MongoDB connection string
+- `MONGODB_DATABASE`: MongoDB database name (normally `traveltalk`)
 - `JWT_SECRET`: required; a unique random secret of at least 32 characters
 - `APP_ENVIRONMENT=production`
 - `COOKIE_SECURE=true`
@@ -165,7 +157,6 @@ Optional feature variables:
   include the frontend origin in that case
 
 Do not configure `GEMINI_API_KEY`, database credentials, or signing secrets as
-frontend build variables. Apply Alembic migrations to the production database
-before using the deployed API. Vercel services do not provision the MySQL
-database for this project. The API reads `DATABASE_URL` from the runtime
-environment and intentionally has no local database fallback.
+frontend build variables. Vercel does not provision MongoDB; use MongoDB Atlas
+or another reachable MongoDB service. Set `MONGODB_URI` explicitly in the
+runtime environment; the local `.env.example` supplies a development URI.

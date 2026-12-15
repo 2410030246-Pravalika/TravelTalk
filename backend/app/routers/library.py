@@ -1,16 +1,17 @@
 import hashlib
 import json
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from app.constants import PHRASE_CATEGORIES, SUPPORTED_LANGUAGES
-from app.db import get_db
+from app.db import get_db, next_id
 from app.dependencies import get_current_user
-from app.models import SavedTranslation, TranslationHistory, TravelPhrase, User
+from app.models import User
 from app.schemas import SavedTranslationRequest
 from app.serializers import serialize_history, serialize_saved
 from app.services.ai import translate_phrase_batch
@@ -29,25 +30,11 @@ def _saved_key(original: str, translated: str, target: str) -> str:
 
 
 @router.get("/api/dashboard/summary")
-def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    history = db.scalars(
-        select(TranslationHistory)
-        .where(TranslationHistory.user_id == user.id)
-        .order_by(TranslationHistory.created_at.desc())
-        .limit(5)
-    ).all()
-    saved = db.scalars(
-        select(SavedTranslation)
-        .where(SavedTranslation.user_id == user.id)
-        .order_by(SavedTranslation.created_at.desc())
-        .limit(4)
-    ).all()
-    history_count = db.scalar(
-        select(func.count()).select_from(TranslationHistory).where(TranslationHistory.user_id == user.id)
-    )
-    saved_count = db.scalar(
-        select(func.count()).select_from(SavedTranslation).where(SavedTranslation.user_id == user.id)
-    )
+def dashboard(user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    history = list(db.translation_history.find({"user_id": user["id"]}).sort("created_at", -1).limit(5))
+    saved = list(db.saved_translations.find({"user_id": user["id"]}).sort("created_at", -1).limit(4))
+    history_count = db.translation_history.count_documents({"user_id": user["id"]})
+    saved_count = db.saved_translations.count_documents({"user_id": user["id"]})
     return {
         "recentTranslations": [serialize_history(row) for row in history],
         "savedPreview": [serialize_saved(row) for row in saved],
@@ -66,7 +53,7 @@ def list_phrases(
     category: str = "All",
     targetLang: str = "English",
     q: str = "",
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     if targetLang not in SUPPORTED_LANGUAGES:
         raise HTTPException(status_code=400, detail="Invalid target language.")
@@ -91,31 +78,33 @@ def list_phrases(
         categories = PHRASE_CATEGORIES if category == "All" else (category,)
         missing_translations = []
         for phrase_category in categories:
-            existing_originals = set(db.scalars(
-                select(TravelPhrase.original_phrase).where(
-                    TravelPhrase.category == phrase_category,
-                    TravelPhrase.source_lang == "English",
-                    TravelPhrase.target_lang == targetLang,
+            existing_originals = {
+                row["original_phrase"] for row in db.travel_phrases.find(
+                    {"category": phrase_category, "source_lang": "English", "target_lang": targetLang},
+                    {"original_phrase": 1},
                 )
-            ).all())
+            }
             category_phrases = [phrase for phrase in BASE_PHRASES if phrase["category"] == phrase_category]
             for phrase in category_phrases:
                 if phrase["original"] in existing_originals:
                     continue
                 known = phrase["translations"].get(targetLang)
                 if known:
-                    db.add(TravelPhrase(
-                        category=phrase_category,
-                        source_lang="English",
-                        target_lang=targetLang,
-                        original_phrase=phrase["original"],
-                        translation=known["text"],
-                        pronunciation=known.get("pronunciation", ""),
-                        phrase_key=_phrase_key(phrase_category, targetLang, phrase["original"]),
-                    ))
+                    try:
+                        db.travel_phrases.insert_one({
+                            "id": next_id(db, "travel_phrases"),
+                            "category": phrase_category,
+                            "source_lang": "English",
+                            "target_lang": targetLang,
+                            "original_phrase": phrase["original"],
+                            "translation": known["text"],
+                            "pronunciation": known.get("pronunciation", ""),
+                            "phrase_key": _phrase_key(phrase_category, targetLang, phrase["original"]),
+                        })
+                    except DuplicateKeyError:
+                        pass
                 else:
                     missing_translations.append((phrase_category, phrase))
-        db.commit()
         if missing_translations:
             try:
                 batch = translate_phrase_batch(
@@ -134,30 +123,33 @@ def list_phrases(
             for phrase_category, phrase in missing_translations:
                 translated = by_original.get(phrase["original"])
                 if translated and translated.get("translation"):
-                    db.add(TravelPhrase(
-                        category=phrase_category,
-                        source_lang="English",
-                        target_lang=targetLang,
-                        original_phrase=phrase["original"],
-                        translation=str(translated["translation"]),
-                        pronunciation=str(translated.get("pronunciation", "")),
-                        phrase_key=_phrase_key(phrase_category, targetLang, phrase["original"]),
-                    ))
-            db.commit()
-        statement = select(TravelPhrase).where(TravelPhrase.target_lang == targetLang)
+                    try:
+                        db.travel_phrases.insert_one({
+                            "id": next_id(db, "travel_phrases"),
+                            "category": phrase_category,
+                            "source_lang": "English",
+                            "target_lang": targetLang,
+                            "original_phrase": phrase["original"],
+                            "translation": str(translated["translation"]),
+                            "pronunciation": str(translated.get("pronunciation", "")),
+                            "phrase_key": _phrase_key(phrase_category, targetLang, phrase["original"]),
+                        })
+                    except DuplicateKeyError:
+                        pass
+        phrase_filter = {"target_lang": targetLang}
         if category != "All":
-            statement = statement.where(TravelPhrase.category == category)
+            phrase_filter["category"] = category
         rows = [
             {
-                "id": row.id,
-                "category": row.category,
-                "sourceLang": row.source_lang,
-                "targetLang": row.target_lang,
-                "originalPhrase": row.original_phrase,
-                "translation": row.translation,
-                "pronunciation": row.pronunciation,
+                "id": row["id"],
+                "category": row["category"],
+                "sourceLang": row["source_lang"],
+                "targetLang": row["target_lang"],
+                "originalPhrase": row["original_phrase"],
+                "translation": row["translation"],
+                "pronunciation": row.get("pronunciation", ""),
             }
-            for row in db.scalars(statement.order_by(TravelPhrase.id.asc())).all()
+            for row in db.travel_phrases.find(phrase_filter).sort("id", 1)
         ]
     query = q.strip().casefold()
     if query:
@@ -169,18 +161,15 @@ def list_phrases(
 
 
 @router.get("/api/saved")
-def list_saved(q: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    statement = select(SavedTranslation).where(SavedTranslation.user_id == user.id)
+def list_saved(q: str = "", user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    query = {"user_id": user["id"]}
     if q.strip():
-        term = f"%{q.strip()}%"
-        statement = statement.where(or_(
-            SavedTranslation.original_text.ilike(term),
-            SavedTranslation.translated_text.ilike(term),
-            SavedTranslation.source_lang.ilike(term),
-            SavedTranslation.target_lang.ilike(term),
-            SavedTranslation.category.ilike(term),
-        ))
-    rows = db.scalars(statement.order_by(SavedTranslation.created_at.desc())).all()
+        term = re.escape(q.strip())
+        query["$or"] = [
+            {field: {"$regex": term, "$options": "i"}}
+            for field in ("original_text", "translated_text", "source_lang", "target_lang", "category")
+        ]
+    rows = list(db.saved_translations.find(query).sort("created_at", -1))
     return {"items": [serialize_saved(row) for row in rows]}
 
 
@@ -189,94 +178,76 @@ def save_translation(
     payload: SavedTranslationRequest,
     response: Response,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     values = payload.model_dump()
     for key in ("originalText", "translatedText", "sourceLang", "targetLang"):
         values[key] = values[key].strip()
     if not all(values[key] for key in ("originalText", "translatedText", "sourceLang", "targetLang")):
         raise HTTPException(status_code=400, detail="Complete translation details are required to save.")
-    existing = db.scalar(select(SavedTranslation).where(
-        SavedTranslation.user_id == user.id,
-        SavedTranslation.original_text == values["originalText"],
-        SavedTranslation.translated_text == values["translatedText"],
-        SavedTranslation.target_lang == values["targetLang"],
-    ))
+    match = {
+        "user_id": user["id"],
+        "original_text": values["originalText"],
+        "translated_text": values["translatedText"],
+        "target_lang": values["targetLang"],
+    }
+    existing = db.saved_translations.find_one(match)
     if existing:
         response.status_code = 200
-        return {"id": existing.id, "alreadySaved": True, "message": "Already in your saved translations."}
-    item = SavedTranslation(
-        user_id=user.id,
-        original_text=values["originalText"],
-        translated_text=values["translatedText"],
-        source_lang=values["sourceLang"],
-        target_lang=values["targetLang"],
-        transliteration=values["transliteration"].strip(),
-        category=(values["category"].strip() or "General")[:60],
-        dedupe_key=_saved_key(values["originalText"], values["translatedText"], values["targetLang"]),
-    )
-    db.add(item)
+        return {"id": existing["id"], "alreadySaved": True, "message": "Already in your saved translations."}
+    item = {
+        "user_id": user["id"],
+        "original_text": values["originalText"],
+        "translated_text": values["translatedText"],
+        "source_lang": values["sourceLang"],
+        "target_lang": values["targetLang"],
+        "transliteration": values["transliteration"].strip(),
+        "category": (values["category"].strip() or "General")[:60],
+        "dedupe_key": _saved_key(values["originalText"], values["translatedText"], values["targetLang"]),
+        "created_at": datetime.now(timezone.utc),
+    }
     try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        existing = db.scalar(select(SavedTranslation).where(
-            SavedTranslation.user_id == user.id,
-            SavedTranslation.original_text == values["originalText"],
-            SavedTranslation.translated_text == values["translatedText"],
-            SavedTranslation.target_lang == values["targetLang"],
-        ))
+        item["id"] = next_id(db, "saved_translations")
+        db.saved_translations.insert_one(item)
+    except DuplicateKeyError:
+        existing = db.saved_translations.find_one(match)
         if existing:
             response.status_code = 200
-            return {"id": existing.id, "alreadySaved": True, "message": "Already in your saved translations."}
+            return {"id": existing["id"], "alreadySaved": True, "message": "Already in your saved translations."}
         raise
-    db.refresh(item)
     return serialize_saved(item)
 
 
 @router.delete("/api/saved/{item_id}")
-def delete_saved(item_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    item = db.scalar(select(SavedTranslation).where(
-        SavedTranslation.id == item_id,
-        SavedTranslation.user_id == user.id,
-    ))
-    if not item:
+def delete_saved(item_id: int, user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    result = db.saved_translations.delete_one({"id": item_id, "user_id": user["id"]})
+    if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Saved item not found.")
-    db.delete(item)
-    db.commit()
     return {"success": True}
 
 
 @router.get("/api/history")
-def list_history(q: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    statement = select(TranslationHistory).where(TranslationHistory.user_id == user.id)
+def list_history(q: str = "", user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    query = {"user_id": user["id"]}
     if q.strip():
-        term = f"%{q.strip()}%"
-        statement = statement.where(or_(
-            TranslationHistory.original_text.ilike(term),
-            TranslationHistory.translated_text.ilike(term),
-            TranslationHistory.source_lang.ilike(term),
-            TranslationHistory.target_lang.ilike(term),
-        ))
-    rows = db.scalars(statement.order_by(TranslationHistory.created_at.desc())).all()
+        term = re.escape(q.strip())
+        query["$or"] = [
+            {field: {"$regex": term, "$options": "i"}}
+            for field in ("original_text", "translated_text", "source_lang", "target_lang")
+        ]
+    rows = list(db.translation_history.find(query).sort("created_at", -1))
     return {"items": [serialize_history(row) for row in rows]}
 
 
 @router.delete("/api/history")
-def clear_history(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    db.query(TranslationHistory).filter(TranslationHistory.user_id == user.id).delete()
-    db.commit()
+def clear_history(user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    db.translation_history.delete_many({"user_id": user["id"]})
     return {"success": True}
 
 
 @router.delete("/api/history/{item_id}")
-def delete_history(item_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    item = db.scalar(select(TranslationHistory).where(
-        TranslationHistory.id == item_id,
-        TranslationHistory.user_id == user.id,
-    ))
-    if not item:
+def delete_history(item_id: int, user: User = Depends(get_current_user), db: Database = Depends(get_db)):
+    result = db.translation_history.delete_one({"id": item_id, "user_id": user["id"]})
+    if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="History item not found.")
-    db.delete(item)
-    db.commit()
     return {"success": True}

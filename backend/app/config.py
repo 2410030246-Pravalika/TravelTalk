@@ -4,12 +4,17 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    database_url: str
+    mongodb_uri: str
+    mongodb_database: str = "traveltalk"
+    mysql_source_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MYSQL_SOURCE_URL", "DATABASE_URL"),
+    )
     jwt_secret: str = Field(min_length=32)
     app_environment: Literal["development", "test", "production"] = "production"
     jwt_algorithm: str = "HS256"
@@ -18,6 +23,7 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_primary_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.8-flash"
+    gemini_request_timeout_ms: int = Field(default=20_000, ge=1_000)
     frontend_url: str = "http://localhost:5173"
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -38,13 +44,6 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
     )
-
-    @field_validator("database_url", mode="before")
-    @classmethod
-    def use_pymysql_driver(cls, value: str) -> str:
-        if value.startswith("mysql://"):
-            return value.replace("mysql://", "mysql+pymysql://", 1)
-        return value
 
     @field_validator("jwt_secret")
     @classmethod

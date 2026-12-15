@@ -18,8 +18,15 @@ def _client() -> "genai.Client":
     if not settings.gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
     from google import genai
+    types = _genai_types()
 
-    return genai.Client(api_key=settings.gemini_api_key)
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options=types.HttpOptions(
+            timeout=settings.gemini_request_timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 def _genai_types():

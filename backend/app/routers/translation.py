@@ -3,13 +3,13 @@ import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 from starlette.concurrency import run_in_threadpool
 
 from app.constants import SUPPORTED_LANGUAGES
-from app.db import get_db
+from app.db import get_db, next_id
 from app.dependencies import get_current_user
-from app.models import TTSCache, TranslationHistory, User
+from app.models import User
 from app.schemas import TTSRequest, TranslationRequest
 from app.serializers import iso
 from app.services.ai import scan_image, synthesize_speech, transcribe_audio, translate_text
@@ -47,7 +47,7 @@ def _image_mime(data: bytes, content_type: str, filename: str) -> str | None:
 
 
 def _history(
-    db: Session,
+    db: Database,
     user_id: int,
     original: str,
     translated: str,
@@ -55,19 +55,19 @@ def _history(
     target: str,
     mode: str,
     transliteration: str = "",
-) -> TranslationHistory:
-    row = TranslationHistory(
-        user_id=user_id,
-        original_text=original,
-        translated_text=translated,
-        source_lang=source,
-        target_lang=target,
-        transliteration=transliteration,
-        mode=mode,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
+) -> dict:
+    row = {
+        "id": next_id(db, "translation_history"),
+        "user_id": user_id,
+        "original_text": original,
+        "translated_text": translated,
+        "source_lang": source,
+        "target_lang": target,
+        "transliteration": transliteration,
+        "mode": mode,
+        "created_at": datetime.now(timezone.utc),
+    }
+    db.translation_history.insert_one(row)
     return row
 
 
@@ -75,7 +75,7 @@ def _history(
 def translate(
     payload: TranslationRequest,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     text = payload.text.strip()
     source_lang = payload.sourceLang.strip()
@@ -106,11 +106,11 @@ def translate(
     created_at = datetime.now(timezone.utc)
     if payload.saveToHistory:
         row = _history(
-            db, user.id, text, result["translatedText"], resolved_source, target_lang,
+            db, user["id"], text, result["translatedText"], resolved_source, target_lang,
             "voice" if payload.mode == "voice" else "text", str(result.get("transliteration") or ""),
         )
-        history_id = row.id
-        created_at = row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at
+        history_id = row["id"]
+        created_at = row["created_at"]
     return {
         "id": history_id,
         "originalText": text,
@@ -155,7 +155,7 @@ async def voice_transcribe(
 
 
 @router.post("/api/tts")
-def tts(payload: TTSRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def tts(payload: TTSRequest, user: User = Depends(get_current_user), db: Database = Depends(get_db)):
     text = payload.text.strip()
     language = payload.language.strip()
     if not text:
@@ -163,15 +163,23 @@ def tts(payload: TTSRequest, user: User = Depends(get_current_user), db: Session
     if len(text) > 1000:
         raise HTTPException(status_code=400, detail="Audio playback is limited to 1,000 characters at a time.")
     key = hashlib.sha256(f"{language.casefold()}::{text}".encode()).hexdigest()
-    cached = db.get(TTSCache, key)
+    cached = db.tts_cache.find_one({"cache_key": key})
     if cached:
-        return {"audioBase64": cached.audio_base64, "mimeType": cached.mime_type or "audio/wav"}
+        return {"audioBase64": cached["audio_base64"], "mimeType": cached.get("mime_type") or "audio/wav"}
     try:
         audio_base64, mime_type = synthesize_speech(text, language)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc) or "Speech synthesis unavailable.")
-    db.add(TTSCache(cache_key=key, audio_base64=audio_base64, mime_type=mime_type))
-    db.commit()
+    db.tts_cache.update_one(
+        {"cache_key": key},
+        {"$setOnInsert": {
+            "cache_key": key,
+            "audio_base64": audio_base64,
+            "mime_type": mime_type,
+            "created_at": datetime.now(timezone.utc),
+        }},
+        upsert=True,
+    )
     return {"audioBase64": audio_base64, "mimeType": mime_type}
 
 
@@ -181,7 +189,7 @@ async def scan_ocr_translate(
     sourceLang: str = Form(default="Auto-detect"),
     targetLang: str = Form(default="English"),
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     contents = await image.read(MAX_IMAGE_BYTES + 1)
     if not contents:
@@ -209,6 +217,6 @@ async def scan_ocr_translate(
     resolved_source = result["detectedLanguage"]
     history_id = None
     if result["extractedText"] and result["translatedText"]:
-        row = _history(db, user.id, result["extractedText"], result["translatedText"], resolved_source, target, "scan")
-        history_id = row.id
+        row = _history(db, user["id"], result["extractedText"], result["translatedText"], resolved_source, target, "scan")
+        history_id = row["id"]
     return {**result, "sourceLang": resolved_source, "targetLang": target, "historyId": history_id}

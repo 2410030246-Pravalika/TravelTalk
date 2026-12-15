@@ -7,50 +7,32 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+import mongomock
 
 os.environ.setdefault("JWT_SECRET", "test-only-secret-that-is-long-enough-123456")
-os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
 
 from app.main import app, unexpected_exception_handler
-from app.db import Base, get_db
-from app.models import PasswordReset, PasswordResetRateLimit, User, UserPreferences
+from app.db import ensure_indexes, get_db
 from app.security import hash_token
 
 
 class APIContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.engine = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        cls.session_factory = sessionmaker(bind=cls.engine, expire_on_commit=False)
-        Base.metadata.create_all(cls.engine)
-
-        def override_get_db():
-            db = cls.session_factory()
-            try:
-                yield db
-            finally:
-                db.close()
-
-        app.dependency_overrides[get_db] = override_get_db
+        cls.mongo_client = mongomock.MongoClient()
+        cls.database = cls.mongo_client["traveltalk_test"]
+        ensure_indexes(cls.database)
+        app.dependency_overrides[get_db] = lambda: cls.database
 
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
-        Base.metadata.drop_all(cls.engine)
-        cls.engine.dispose()
+        cls.mongo_client.close()
 
     def setUp(self):
-        with self.session_factory() as db:
-            for table in reversed(Base.metadata.sorted_tables):
-                db.execute(delete(table))
-            db.commit()
+        for collection in self.database.list_collection_names():
+            self.database[collection].delete_many({})
         self.client = TestClient(app, client=("127.0.0.1", 50000))
 
     def register(self, email="traveler@example.com"):
@@ -69,6 +51,20 @@ class APIContractTests(unittest.TestCase):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_gemini_requests_have_bounded_timeout_and_no_retries(self):
+        from app.services.ai import _client
+
+        with (
+            patch("app.config.settings.gemini_api_key", "test-key"),
+            patch("app.config.settings.gemini_request_timeout_ms", 1234),
+            patch("google.genai.Client") as create_client,
+        ):
+            _client()
+
+        options = create_client.call_args.kwargs["http_options"]
+        self.assertEqual(options.timeout, 1234)
+        self.assertEqual(options.retry_options.attempts, 1)
 
     def test_unexpected_exceptions_are_logged_without_exposing_details_to_client(self):
         secret_like_value = "mysql://dbuser:dbpassword@db.example.test/traveltalk"
@@ -164,18 +160,17 @@ class APIContractTests(unittest.TestCase):
         send_email.assert_called_once()
         recipient, token = send_email.call_args.args
         self.assertEqual(recipient, "traveler@example.com")
-        with self.session_factory() as db:
-            reset_record = db.query(PasswordReset).one()
-            self.assertEqual(reset_record.token_hash, hash_token(token))
-            self.assertNotEqual(reset_record.token_hash, token)
-            expiry = reset_record.expires_at
-            if expiry.tzinfo is None:
-                expiry = expiry.replace(tzinfo=timezone.utc)
-            self.assertAlmostEqual(
-                (expiry - datetime.now(timezone.utc)).total_seconds(),
-                15 * 60,
-                delta=5,
-            )
+        reset_record = self.database.password_resets.find_one({"user_id": 1})
+        self.assertEqual(reset_record["token_hash"], hash_token(token))
+        self.assertNotEqual(reset_record["token_hash"], token)
+        expiry = reset_record["expires_at"]
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        self.assertAlmostEqual(
+            (expiry - datetime.now(timezone.utc)).total_seconds(),
+            15 * 60,
+            delta=5,
+        )
         reset = self.client.post(
             "/api/auth/reset-password",
             json={
@@ -270,8 +265,7 @@ class APIContractTests(unittest.TestCase):
         self.assertNotIn("sent", response.json()["message"])
         self.assertNotIn("resetUrl", response.json())
         send_email.assert_not_called()
-        with self.session_factory() as db:
-            self.assertEqual(db.query(PasswordReset).count(), 0)
+        self.assertEqual(self.database.password_resets.count_documents({}), 0)
 
     def test_password_reset_rate_limit_applies_to_email_and_client_ip(self):
         with (
@@ -299,8 +293,7 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(limited.status_code, 429)
         self.assertEqual(limited.headers["Retry-After"], "900")
-        with self.session_factory() as db:
-            rate_keys = [row.key_hash for row in db.query(PasswordResetRateLimit).all()]
+        rate_keys = [row["key_hash"] for row in self.database.password_reset_rate_limits.find()]
         self.assertTrue(rate_keys)
         self.assertTrue(all(len(key) == 64 for key in rate_keys))
         self.assertNotIn("traveler@example.com", rate_keys)
@@ -383,10 +376,11 @@ class APIContractTests(unittest.TestCase):
                 json={"email": "traveler@example.com"},
             )
         token = parse_qs(urlparse(response.json()["resetUrl"]).fragment)["token"][0]
-        with self.session_factory() as db:
-            reset_record = db.query(PasswordReset).one()
-            reset_record.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-            db.commit()
+        reset_record = self.database.password_resets.find_one({"user_id": 1})
+        self.database.password_resets.update_one(
+            {"_id": reset_record["_id"]},
+            {"$set": {"expires_at": datetime.now(timezone.utc) - timedelta(minutes=1)}},
+        )
 
         reset = self.client.post(
             "/api/auth/reset-password",
@@ -430,8 +424,8 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(response.json(), unknown_response.json())
         self.assertIn("email delivery succeeds", response.json()["message"])
         self.assertEqual(delivery_logs.output, ["ERROR:app.routers.auth:Password reset email delivery failed."])
-        with self.session_factory() as db:
-            self.assertTrue(db.query(PasswordReset).one().used)
+        reset_record = self.database.password_resets.find_one({"user_id": 1})
+        self.assertTrue(reset_record["used"])
 
     def test_tts_caches_audio_larger_than_mysql_text_limit(self):
         self.assertEqual(self.register().status_code, 201)
@@ -618,10 +612,8 @@ class APIContractTests(unittest.TestCase):
         )
         self.assertEqual(preferences.status_code, 200, preferences.text)
         self.assertEqual(preferences.json()["preferredTargetLang"], "Tamil")
-        with self.session_factory() as db:
-            user = db.query(User).filter_by(email="traveler@example.com").one()
-            pref = db.query(UserPreferences).filter_by(user_id=user.id).one()
-            self.assertEqual(pref.preferred_target_language, "Tamil")
+        user = self.database.users.find_one({"email": "traveler@example.com"})
+        self.assertEqual(user["preferences"]["preferred_target_language"], "Tamil")
 
         self.client.post("/api/auth/logout")
         relogin = self.client.post(
@@ -659,6 +651,50 @@ class APIContractTests(unittest.TestCase):
         history_id = self.client.get("/api/history").json()["items"][0]["id"]
         self.assertEqual(self.client.delete(f"/api/history/{history_id}").status_code, 200)
         self.assertEqual(self.client.get("/api/history").json()["items"], [])
+
+    def test_mysql_import_preserves_ids_and_embeds_user_preferences(self):
+        from migrate_mysql_to_mongodb import TABLES, migrate
+
+        source_rows = {table: [] for table in TABLES}
+        source_rows["users"] = [{
+            "id": 17,
+            "full_name": "Test Traveler",
+            "email": "traveler@example.com",
+            "password_hash": "hash",
+            "preferred_language": "te",
+            "preferred_source_lang": "English",
+            "preferred_target_lang": "Telugu",
+            "voice_rate": 1.0,
+            "voice_auto_play": True,
+            "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
+        }]
+        source_rows["user_preferences"] = [{
+            "id": 23,
+            "user_id": 17,
+            "preferred_source_language": "Hindi",
+            "preferred_target_language": "Telugu",
+            "voice_rate": 1.2,
+            "voice_auto_play": False,
+            "updated_at": datetime.now(timezone.utc),
+        }]
+        source_rows["sessions"] = [{
+            "id": 31,
+            "user_id": 17,
+            "jti": "session-token-id",
+            "expires_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(timezone.utc),
+        }]
+        target = mongomock.MongoClient()["migration_test"]
+        with patch("migrate_mysql_to_mongodb._read_source_rows", return_value=source_rows):
+            counts = migrate("mysql://source", target)
+
+        migrated_user = target.users.find_one({"id": 17})
+        self.assertEqual(counts["users"], 1)
+        self.assertEqual(migrated_user["preferences"]["id"], 23)
+        self.assertEqual(migrated_user["preferences"]["preferred_source_language"], "Hindi")
+        self.assertEqual(target.sessions.find_one({"jti": "session-token-id"})["id"], 31)
+        self.assertEqual(target.counters.find_one({"_id": "users"})["value"], 17)
 
 
 if __name__ == "__main__":
