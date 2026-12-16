@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import re
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ from app.serializers import iso
 from app.services.ai import scan_image, synthesize_speech, transcribe_audio, translate_text
 
 router = APIRouter(tags=["translation and voice"])
+logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 ALLOWED_AUDIO = {"audio/webm", "audio/wav", "audio/mp3", "audio/mpeg", "audio/ogg", "audio/mp4", "audio/x-m4a"}
@@ -96,7 +98,11 @@ def translate(
             "Spoken traveler conversation" if payload.mode == "voice" else "Travel communication",
         )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc) or "Translation failed. Please try again.")
+        logger.warning("Translation request failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="The translation service is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
     detected = str(result.get("detectedLanguage") or "").strip()
     resolved_source = detected if source_lang == "Auto-detect" or (

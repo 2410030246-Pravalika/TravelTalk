@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,15 +15,93 @@ from app.dependencies import get_current_user
 from app.models import User
 from app.schemas import SavedTranslationRequest
 from app.serializers import serialize_history, serialize_saved
-from app.services.ai import translate_phrase_batch
+from app.services.ai import translate_phrase_batch, translate_phrase_batch_mymemory
 
 router = APIRouter(tags=["history and phrasebook"])
+logger = logging.getLogger(__name__)
 
 with Path(__file__).resolve().parents[1].joinpath("phrase_seed.json").open(encoding="utf-8") as seed_file:
     BASE_PHRASES = json.load(seed_file)
 
+
 def _phrase_key(category: str, language: str, original: str) -> str:
     return hashlib.sha256(f"{category}\0English\0{language}\0{original}".encode("utf-8")).hexdigest()
+
+
+def _translate_missing_phrases(
+    db: Database,
+    target_lang: str,
+    missing_translations: list[tuple[str, dict]],
+) -> list[dict]:
+    if not missing_translations:
+        return []
+
+    translations = []
+    try:
+        translations = translate_phrase_batch_mymemory(
+            [phrase["original"] for _, phrase in missing_translations],
+            target_lang,
+        )
+    except Exception as exc:
+        logger.warning("MyMemory phrase translation failed (%s).", type(exc).__name__)
+
+    translated_originals = {
+        str(item.get("original", ""))
+        for item in translations if isinstance(item, dict) and item.get("translation")
+    }
+    remaining = [
+        item for item in missing_translations
+        if item[1]["original"] not in translated_originals
+    ]
+    if remaining:
+        try:
+            translations.extend(
+                translate_phrase_batch([phrase["original"] for _, phrase in remaining], target_lang)
+            )
+        except Exception as exc:
+            logger.warning("Gemini phrase translation failed (%s).", type(exc).__name__)
+
+    by_original = {
+        str(item.get("original", "")): item
+        for item in translations if isinstance(item, dict)
+    }
+    response_rows = []
+    for phrase_category, phrase in missing_translations:
+        translated = by_original.get(phrase["original"])
+        if not translated or not translated.get("translation"):
+            continue
+        row = {
+            "category": phrase_category,
+            "sourceLang": "English",
+            "targetLang": target_lang,
+            "originalPhrase": phrase["original"],
+            "translation": str(translated["translation"]),
+            "pronunciation": str(translated.get("pronunciation", "")),
+        }
+        response_rows.append(row)
+        row["id"] = 1_000_000 + next(
+            index for index, item in enumerate(BASE_PHRASES)
+            if item["original"] == phrase["original"]
+        )
+        try:
+            identifier = next_id(db, "travel_phrases")
+            db.travel_phrases.insert_one({
+                "id": identifier,
+                "source_lang": "English",
+                "target_lang": target_lang,
+                "category": phrase_category,
+                "original_phrase": phrase["original"],
+                "translation": str(translated["translation"]),
+                "pronunciation": str(translated.get("pronunciation", "")),
+                "phrase_key": _phrase_key(phrase_category, target_lang, phrase["original"]),
+            })
+        except DuplicateKeyError:
+            pass
+        except Exception as exc:
+            logger.warning("Phrase translation could not be cached (%s).", type(exc).__name__)
+        else:
+            row["id"] = identifier
+    return response_rows
 
 
 def _saved_key(original: str, translated: str, target: str) -> str:
@@ -75,9 +154,9 @@ def list_phrases(
             if category == "All" or entry["category"] == category
         ]
     else:
-        categories = PHRASE_CATEGORIES if category == "All" else (category,)
         missing_translations = []
-        for phrase_category in categories:
+        requested_categories = PHRASE_CATEGORIES if category == "All" else (category,)
+        for phrase_category in requested_categories:
             existing_originals = {
                 row["original_phrase"] for row in db.travel_phrases.find(
                     {"category": phrase_category, "source_lang": "English", "target_lang": targetLang},
@@ -105,37 +184,7 @@ def list_phrases(
                         pass
                 else:
                     missing_translations.append((phrase_category, phrase))
-        if missing_translations:
-            try:
-                batch = translate_phrase_batch(
-                    [phrase["original"] for _, phrase in missing_translations],
-                    targetLang,
-                )
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=502,
-                    detail=str(exc) or "Unable to load phrases for this language.",
-                )
-            by_original = {
-                str(item.get("original", "")): item
-                for item in batch if isinstance(item, dict)
-            }
-            for phrase_category, phrase in missing_translations:
-                translated = by_original.get(phrase["original"])
-                if translated and translated.get("translation"):
-                    try:
-                        db.travel_phrases.insert_one({
-                            "id": next_id(db, "travel_phrases"),
-                            "category": phrase_category,
-                            "source_lang": "English",
-                            "target_lang": targetLang,
-                            "original_phrase": phrase["original"],
-                            "translation": str(translated["translation"]),
-                            "pronunciation": str(translated.get("pronunciation", "")),
-                            "phrase_key": _phrase_key(phrase_category, targetLang, phrase["original"]),
-                        })
-                    except DuplicateKeyError:
-                        pass
+        translated_rows = _translate_missing_phrases(db, targetLang, missing_translations)
         phrase_filter = {"target_lang": targetLang}
         if category != "All":
             phrase_filter["category"] = category
@@ -151,13 +200,40 @@ def list_phrases(
             }
             for row in db.travel_phrases.find(phrase_filter).sort("id", 1)
         ]
+        cached_originals = {row["originalPhrase"] for row in rows}
+        rows.extend(
+            {
+                "id": translated["id"],
+                **{key: value for key, value in translated.items() if key != "id"},
+            }
+            for translated in translated_rows
+            if translated["originalPhrase"] not in cached_originals
+        )
     query = q.strip().casefold()
     if query:
         rows = [
             row for row in rows
             if any(query in str(row[field]).casefold() for field in ("originalPhrase", "translation", "category", "pronunciation"))
         ]
-    return {"phrases": rows}
+    response = {"phrases": rows}
+    if targetLang != "English" and missing_translations:
+        requested_count = sum(
+            1 for phrase in BASE_PHRASES
+            if category == "All" or phrase["category"] == category
+        )
+        if len(rows) < requested_count:
+            available_count = len(rows)
+            if available_count:
+                response["warning"] = (
+                    f"Showing {available_count} of {requested_count} {targetLang} phrases. "
+                    "Some translations are temporarily unavailable."
+                )
+            else:
+                response["warning"] = (
+                    f"Translations for {targetLang} are temporarily unavailable. "
+                    "Please try again shortly."
+                )
+    return response
 
 
 @router.get("/api/saved")

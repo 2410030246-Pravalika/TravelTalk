@@ -35,6 +35,7 @@ export function PhrasesPage() {
   const [search, setSearch] = useState('');
 
   const [phrases, setPhrases] = useState<PhraseItem[]>([]);
+  const visiblePhrases = phrases.filter((item) => item.targetLang === targetLang);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [copiedId, setCopiedId] = useState<number | null>(null);
@@ -78,6 +79,7 @@ export function PhrasesPage() {
     let active = true;
     setLoading(true);
     setError('');
+    setPhrases([]);
 
     const params = new URLSearchParams({
       category,
@@ -87,9 +89,11 @@ export function PhrasesPage() {
       params.set('q', search.trim());
     }
 
-    apiFetch<{ phrases: PhraseItem[] }>(`/api/phrases?${params.toString()}`)
+    apiFetch<{ phrases: PhraseItem[]; warning?: string }>(`/api/phrases?${params.toString()}`)
       .then((res) => {
-        if (active) setPhrases(res.phrases);
+        if (!active) return;
+        setPhrases(res.phrases);
+        setError(res.warning || '');
       })
       .catch((err: unknown) => {
         if (active) {
@@ -266,13 +270,17 @@ export function PhrasesPage() {
             <Loader2 className="h-6 w-6 animate-spin text-[#173F35]" aria-hidden="true" />
             <p className="text-sm">Loading {targetLang} travel phrases...</p>
           </div>
-        ) : phrases.length === 0 ? (
+        ) : visiblePhrases.length === 0 ? (
           <div className="rounded-3xl bg-white border border-[#173F35]/10 p-12 text-center">
-            <p className="text-sm text-[#777B78]">No matching phrases found.</p>
+            <p className="text-sm text-[#777B78]">
+              {error
+                ? `No cached ${targetLang} phrases are available yet. Please try again later.`
+                : 'No matching phrases found.'}
+            </p>
           </div>
         ) : (
           <div className="grid md:grid-cols-2 gap-4">
-            {phrases.map((item) => {
+            {visiblePhrases.map((item) => {
               const isSaved = savedIds.has(`${item.originalPhrase}::${item.targetLang}`);
               const isCopied = copiedId === item.id;
 

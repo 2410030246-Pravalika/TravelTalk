@@ -66,6 +66,115 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(options.timeout, 1234)
         self.assertEqual(options.retry_options.attempts, 1)
 
+    def test_translation_falls_back_only_when_primary_model_is_unavailable(self):
+        from app.services.ai import _generate
+
+        model_error = RuntimeError("model not found")
+        model_error.code = 404
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.side_effect = [model_error, response]
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types") as genai_types,
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+        ):
+            result = _generate("Translate hello")
+
+        self.assertIs(result, response)
+        self.assertEqual(
+            [call.kwargs["model"] for call in client.models.generate_content.call_args_list],
+            ["primary-model", "fallback-model"],
+        )
+        genai_types.assert_called_once()
+
+    def test_translation_falls_back_when_primary_model_is_overloaded(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("503 UNAVAILABLE: temporary overload details")
+        provider_error.code = 503
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.side_effect = [provider_error, response]
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            result = _generate("Translate hello")
+
+        self.assertIs(result, response)
+        self.assertEqual(client.models.generate_content.call_count, 2)
+
+    def test_translation_returns_safe_message_when_both_models_are_overloaded(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("503 UNAVAILABLE: temporary overload details")
+        provider_error.code = 503
+        client = Mock()
+        client.models.generate_content.side_effect = [provider_error, provider_error]
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "busy right now") as raised:
+                _generate("Translate hello")
+
+        self.assertNotIn("temporary overload details", str(raised.exception))
+        self.assertEqual(client.models.generate_content.call_count, 2)
+
+    def test_translation_does_not_wait_for_fallback_after_provider_timeout(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError(
+            "504 DEADLINE_EXCEEDED: {'error': {'message': 'Deadline expired before operation could complete.'}}"
+        )
+        provider_error.code = 504
+        client = Mock()
+        client.models.generate_content.side_effect = provider_error
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            self.assertRaisesRegex(RuntimeError, "took too long"),
+        ):
+            _generate("Translate hello")
+
+        client.models.generate_content.assert_called_once()
+
+    def test_translation_endpoint_does_not_return_provider_error_payload(self):
+        self.assertEqual(self.register().status_code, 201)
+        provider_error = RuntimeError(
+            "504 DEADLINE_EXCEEDED: {'error': {'message': 'Deadline expired before operation could complete.'}}"
+        )
+        with patch("app.routers.translation.translate_text", side_effect=provider_error):
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Where is the station?",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                },
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json()["error"],
+            "The translation service is temporarily unavailable. Please try again shortly.",
+        )
+        self.assertNotIn("DEADLINE_EXCEEDED", response.text)
+
     def test_unexpected_exceptions_are_logged_without_exposing_details_to_client(self):
         secret_like_value = "mysql://dbuser:dbpassword@db.example.test/traveltalk"
         request = Mock(method="POST", url=Mock(path="/api/auth/login"))
@@ -102,7 +211,7 @@ class APIContractTests(unittest.TestCase):
             {"id", "category", "sourceLang", "targetLang", "originalPhrase", "translation", "pronunciation"},
         )
 
-    def test_phrasebook_translates_all_missing_categories_in_one_batch_and_caches_results(self):
+    def test_phrasebook_translates_all_missing_categories_before_returning_and_caches_results(self):
         def translated_batch(originals, _target_language):
             return [
                 {
@@ -113,16 +222,172 @@ class APIContractTests(unittest.TestCase):
                 for original in originals
             ]
 
-        with patch("app.routers.library.translate_phrase_batch", side_effect=translated_batch) as translate:
+        with patch(
+            "app.routers.library.translate_phrase_batch_mymemory",
+            side_effect=translated_batch,
+        ) as translate:
             response = self.client.get("/api/phrases", params={"targetLang": "Gujarati"})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(len(response.json()["phrases"]), 36)
+            self.assertNotIn("warning", response.json())
             self.assertEqual(translate.call_count, 1)
 
             cached_response = self.client.get("/api/phrases", params={"targetLang": "Gujarati"})
             self.assertEqual(cached_response.status_code, 200, cached_response.text)
             self.assertEqual(len(cached_response.json()["phrases"]), 36)
             self.assertEqual(translate.call_count, 1)
+
+    def test_phrasebook_returns_seeded_phrases_when_provider_translation_fails(self):
+        with (
+            patch(
+                "app.routers.library.translate_phrase_batch_mymemory",
+                return_value=[],
+            ),
+            patch(
+                "app.routers.library.translate_phrase_batch",
+                side_effect=RuntimeError("provider deadline details"),
+            ),
+        ):
+            response = self.client.get("/api/phrases", params={"targetLang": "Malayalam"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(len(payload["phrases"]), 7)
+        self.assertTrue(all(phrase["targetLang"] == "Malayalam" for phrase in payload["phrases"]))
+        self.assertTrue(all(phrase["translation"] for phrase in payload["phrases"]))
+        self.assertEqual(
+            payload["warning"],
+            "Showing 7 of 36 Malayalam phrases. Some translations are temporarily unavailable.",
+        )
+
+    def test_phrasebook_explains_when_no_cached_language_phrases_exist(self):
+        with (
+            patch(
+                "app.routers.library.translate_phrase_batch_mymemory",
+                return_value=[],
+            ),
+            patch(
+                "app.routers.library.translate_phrase_batch",
+                side_effect=RuntimeError("provider deadline details"),
+            ),
+        ):
+            response = self.client.get("/api/phrases", params={"targetLang": "Bengali"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["phrases"], [])
+        self.assertEqual(
+            payload["warning"],
+            "Translations for Bengali are temporarily unavailable. Please try again shortly.",
+        )
+
+    def test_phrasebook_uses_mymemory_results_immediately_and_caches_them(self):
+        def translated_batch(originals, _target_language):
+            return [
+                {"original": original, "translation": f"Arabic: {original}", "pronunciation": ""}
+                for original in originals
+            ]
+
+        with (
+            patch(
+                "app.routers.library.translate_phrase_batch_mymemory",
+                side_effect=translated_batch,
+            ) as fallback,
+            patch("app.routers.library.translate_phrase_batch") as gemini,
+        ):
+            first_response = self.client.get("/api/phrases", params={"targetLang": "Arabic"})
+            self.assertEqual(first_response.status_code, 200, first_response.text)
+            self.assertEqual(len(first_response.json()["phrases"]), 36)
+            self.assertEqual(fallback.call_count, 1)
+            gemini.assert_not_called()
+
+            cached_response = self.client.get("/api/phrases", params={"targetLang": "Arabic"})
+
+        self.assertEqual(cached_response.status_code, 200, cached_response.text)
+        self.assertEqual(len(cached_response.json()["phrases"]), 36)
+        self.assertTrue(
+            all(item["translation"].startswith("Arabic: ") for item in cached_response.json()["phrases"])
+        )
+        self.assertEqual(fallback.call_count, 1)
+
+    def test_selected_category_is_translated_first_for_the_language(self):
+        def translated_batch(originals, _target_language):
+            return [
+                {"original": original, "translation": f"Gujarati: {original}", "pronunciation": ""}
+                for original in originals
+            ]
+
+        with patch(
+            "app.routers.library.translate_phrase_batch_mymemory",
+            side_effect=translated_batch,
+        ) as translate:
+            response = self.client.get(
+                "/api/phrases",
+                params={"targetLang": "Gujarati", "category": "Hotel & Accommodation"},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(response.json()["phrases"]), 4)
+            self.assertNotIn("warning", response.json())
+            self.assertEqual(
+                translate.call_args.args[0][:4],
+                [
+                    "I have a reservation under my name.",
+                    "What is the Wi-Fi password?",
+                    "What time is check-out?",
+                    "Could I have an extra towel, please?",
+                ],
+            )
+            self.assertEqual(len(translate.call_args.args[0]), 4)
+
+            cached_response = self.client.get(
+                "/api/phrases",
+                params={"targetLang": "Gujarati", "category": "Hotel & Accommodation"},
+            )
+
+        self.assertEqual(len(cached_response.json()["phrases"]), 4)
+        self.assertTrue(
+            all(item["translation"].startswith("Gujarati: ") for item in cached_response.json()["phrases"])
+        )
+
+    def test_phrasebook_returns_translations_when_database_cache_write_fails(self):
+        def translated_batch(originals, _target_language):
+            return [
+                {"original": original, "translation": f"Punjabi: {original}", "pronunciation": ""}
+                for original in originals
+            ]
+
+        with (
+            patch(
+                "app.routers.library.translate_phrase_batch_mymemory",
+                side_effect=translated_batch,
+            ),
+            patch("app.routers.library.next_id", side_effect=RuntimeError("database unavailable")),
+        ):
+            response = self.client.get(
+                "/api/phrases",
+                params={"targetLang": "Punjabi", "category": "Hotel & Accommodation"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        phrases = response.json()["phrases"]
+        self.assertEqual(len(phrases), 4)
+        self.assertTrue(all(item["translation"].startswith("Punjabi: ") for item in phrases))
+
+    def test_mymemory_phrase_translation_uses_target_language_code(self):
+        from app.services.ai import _translate_phrase_with_mymemory
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = (
+            b'{"responseStatus":200,"responseData":{"translatedText":"\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7"}}'
+        )
+        with patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen:
+            result = _translate_phrase_with_mymemory("Hello", "Arabic")
+
+        self.assertEqual(result["original"], "Hello")
+        self.assertEqual(result["translation"], "مرحبا")
+        self.assertIn("langpair=en%7Car", urlopen.call_args.args[0].full_url)
 
     def test_phrase_categories_are_public(self):
         response = self.client.get("/api/phrases/categories")

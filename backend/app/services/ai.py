@@ -1,5 +1,7 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import re
 import urllib.parse
 import urllib.request
@@ -9,9 +11,10 @@ if TYPE_CHECKING:
     from google import genai
 
 from app.config import settings
-from app.constants import SUPPORTED_LANGUAGES
+from app.constants import LANGUAGE_NAME_TO_CODE, SUPPORTED_LANGUAGES
 
 LATIN_TARGET_LANGS = {"English", "French", "Spanish", "German", "Portuguese"}
+logger = logging.getLogger(__name__)
 
 
 def _client() -> "genai.Client":
@@ -46,7 +49,9 @@ def _generate(contents, response_mime_type: str = "application/json"):
     client = _client()
     types = _genai_types()
     last_error = None
-    for model in (settings.gemini_primary_model, settings.gemini_fallback_model):
+    last_code = None
+    models = dict.fromkeys((settings.gemini_primary_model, settings.gemini_fallback_model))
+    for model in models:
         try:
             return client.models.generate_content(
                 model=model,
@@ -55,7 +60,35 @@ def _generate(contents, response_mime_type: str = "application/json"):
             )
         except Exception as exc:
             last_error = exc
-    raise RuntimeError(str(last_error or "AI request failed."))
+            code = getattr(exc, "code", None)
+            last_code = code
+            message = str(exc).casefold()
+            deadline_exceeded = isinstance(exc, TimeoutError) or code == 504 or any(
+                marker in message
+                for marker in ("deadline_exceeded", "deadline expired", "timed out")
+            )
+            model_unavailable = code == 404 or (
+                code == 400
+                and "model" in message
+                and any(phrase in message for phrase in ("not found", "not supported", "unknown"))
+            )
+            provider_busy = code in {429, 500, 502, 503}
+            if deadline_exceeded or model == settings.gemini_fallback_model or not (
+                model_unavailable or provider_busy
+            ):
+                break
+            logger.warning(
+                "Gemini model %s returned provider status %s; trying the fallback model.",
+                model,
+                code,
+            )
+    if isinstance(last_error, TimeoutError) or last_code == 504:
+        message = "The AI service took too long to respond. Please try again."
+    elif last_code in {429, 500, 502, 503}:
+        message = "The translation service is busy right now. Please try again in a moment."
+    else:
+        message = "The translation service is temporarily unavailable. Please try again shortly."
+    raise RuntimeError(message) from last_error
 
 
 def translate_text(text: str, source_lang: str, target_lang: str, context: str = "") -> dict:
@@ -91,6 +124,45 @@ def translate_phrase_batch(phrases: list[str], target_lang: str) -> list[dict]:
     )
     result = _json_text(_generate(prompt).text)
     return result if isinstance(result, list) else []
+
+
+def _translate_phrase_with_mymemory(phrase: str, target_lang: str) -> dict | None:
+    language_code = LANGUAGE_NAME_TO_CODE[target_lang]
+    query = urllib.parse.urlencode({
+        "q": phrase,
+        "langpair": f"en|{language_code}",
+    })
+    request = urllib.request.Request(
+        f"https://api.mymemory.translated.net/get?{query}",
+        headers={"User-Agent": "TravelTalk/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        logger.warning("MyMemory phrase translation failed (%s).", type(exc).__name__)
+        return None
+
+    translation = str(payload.get("responseData", {}).get("translatedText", "")).strip()
+    if payload.get("responseStatus") != 200 or not translation:
+        logger.warning("MyMemory returned no phrase translation for status %s.", payload.get("responseStatus"))
+        return None
+    return {
+        "original": phrase,
+        "translation": translation,
+        "pronunciation": "",
+    }
+
+
+def translate_phrase_batch_mymemory(phrases: list[str], target_lang: str) -> list[dict]:
+    if target_lang not in LANGUAGE_NAME_TO_CODE:
+        raise ValueError(f"MyMemory does not support phrase translation for {target_lang}.")
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        results = executor.map(
+            lambda phrase: _translate_phrase_with_mymemory(phrase, target_lang),
+            phrases,
+        )
+        return [result for result in results if result]
 
 
 def _detected_image_language(extracted_text: str, reported_language: str, source_hint: str) -> str:

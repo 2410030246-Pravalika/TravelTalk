@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_primary_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.8-flash"
-    gemini_request_timeout_ms: int = Field(default=20_000, ge=1_000)
+    gemini_request_timeout_ms: int = Field(default=10_000, ge=1_000)
     frontend_url: str = "http://localhost:5173"
     smtp_host: str | None = None
     smtp_port: int = 587

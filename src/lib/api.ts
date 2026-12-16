@@ -43,7 +43,19 @@ export async function apiFetch<T>(
 
   const contentType = response.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
-  const data = isJson ? await response.json() : { error: await response.text() };
+  let data: Record<string, unknown> | null = null;
+  if (isJson) {
+    try {
+      const parsed: unknown = await response.json();
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      }
+    } catch {
+      if (response.ok) {
+        throw new ApiError('Unexpected server response format. Please try again.', response.status);
+      }
+    }
+  }
 
   if (
     response.status === 401 &&
@@ -53,8 +65,18 @@ export async function apiFetch<T>(
   }
 
   if (!response.ok) {
+    const message =
+      response.status === 504
+        ? 'The service took too long to respond. Please try again.'
+        : response.status >= 500
+          ? 'The service is temporarily unavailable. Please try again shortly.'
+          : typeof data?.detail === 'string'
+            ? data.detail
+            : typeof data?.error === 'string'
+              ? data.error
+              : `Request failed (${response.status})`;
     throw new ApiError(
-      data?.error || `Request failed (${response.status})`,
+      message,
       response.status
     );
   }
