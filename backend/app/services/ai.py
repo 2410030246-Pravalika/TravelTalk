@@ -55,6 +55,7 @@ def _generate(contents, response_mime_type: str = "application/json"):
     model_list = list(models)
     for model_index, model in enumerate(model_list):
         is_fallback = model_index == len(model_list) - 1
+        deadline_exceeded = False
         model_unavailable = False
         provider_busy = False
         for attempt in range(2 if is_fallback else 1):
@@ -80,6 +81,11 @@ def _generate(contents, response_mime_type: str = "application/json"):
                 )
                 provider_busy = code in {429, 500, 502, 503}
                 if deadline_exceeded:
+                    if not is_fallback:
+                        logger.warning(
+                            "Gemini model %s timed out; trying the fallback model.",
+                            model,
+                        )
                     break
                 if is_fallback and attempt == 0 and code in {500, 502, 503}:
                     logger.warning(
@@ -97,7 +103,7 @@ def _generate(contents, response_mime_type: str = "application/json"):
                     )
                     break
                 break
-        if not is_fallback and not (model_unavailable or provider_busy):
+        if not is_fallback and not (deadline_exceeded or model_unavailable or provider_busy):
             break
     if isinstance(last_error, TimeoutError) or last_code == 504:
         message = "The AI service took too long to respond. Please try again."

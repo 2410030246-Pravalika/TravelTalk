@@ -158,26 +158,31 @@ class APIContractTests(unittest.TestCase):
         self.assertNotIn("temporary overload details", str(raised.exception))
         self.assertEqual(client.models.generate_content.call_count, 3)
 
-    def test_translation_does_not_wait_for_fallback_after_provider_timeout(self):
+    def test_translation_tries_fallback_after_primary_provider_timeout(self):
         from app.services.ai import _generate
 
         provider_error = RuntimeError(
             "504 DEADLINE_EXCEEDED: {'error': {'message': 'Deadline expired before operation could complete.'}}"
         )
         provider_error.code = 504
+        response = Mock(text='{"translatedText":"Hola"}')
         client = Mock()
-        client.models.generate_content.side_effect = provider_error
+        client.models.generate_content.side_effect = [provider_error, response]
 
         with (
             patch("app.services.ai._client", return_value=client),
             patch("app.services.ai._genai_types"),
             patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
             patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
-            self.assertRaisesRegex(RuntimeError, "took too long"),
+            self.assertLogs("app.services.ai", level="WARNING"),
         ):
-            _generate("Translate hello")
+            result = _generate("Translate hello")
 
-        client.models.generate_content.assert_called_once()
+        self.assertIs(result, response)
+        self.assertEqual(
+            [call.kwargs["model"] for call in client.models.generate_content.call_args_list],
+            ["primary-model", "fallback-model"],
+        )
 
     def test_translation_endpoint_does_not_return_provider_error_payload(self):
         self.assertEqual(self.register().status_code, 201)
