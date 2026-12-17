@@ -92,7 +92,9 @@ name. Set `JWT_SECRET` to a newly generated secret. Keep all credentials in
 this file, not in frontend code.
 
 ```dotenv
-MONGODB_URI=mongodb://localhost:27017
+MONGODB_URI=
+For local MongoDB: Use mongodb://localhost:27017 (or your local instance URI).
+For MongoDB Atlas: Paste your Atlas connection string (SRV URI), percent-encode any special characters in your database username/password (such as @, :, /, ?, #, %), and—if deploying to Vercel—add 0.0.0.0/0 under Network Access in Atlas with the temporary toggle turned off so serverless functions can connect.
 MONGODB_DATABASE=traveltalk
 JWT_SECRET=<output-of-openssl-rand>
 ```
