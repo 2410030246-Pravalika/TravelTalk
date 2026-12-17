@@ -150,8 +150,9 @@ Optional feature variables:
 
 - `GEMINI_API_KEY`: enables Gemini-powered translation, phrasebook completion,
   voice, and OCR
-- `GEMINI_REQUEST_TIMEOUT_MS`: maximum wait for a Gemini request in milliseconds
-  (defaults to `10000`)
+- `GEMINI_REQUEST_TIMEOUT_MS`: total time budget in milliseconds for translation,
+  OCR, and transcription, shared by primary and fallback attempts (defaults to
+  `10000`)
 - Phrasebook requests translate the selected category with the keyless
   MyMemory API before responding, then use Gemini for any phrases MyMemory
   could not translate. Successful translations are cached in MongoDB and are

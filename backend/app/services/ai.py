@@ -33,10 +33,13 @@ def _create_client(api_key: str, timeout_ms: int) -> "genai.Client":
     )
 
 
-def _client() -> "genai.Client":
+def _client(timeout_ms: int | None = None) -> "genai.Client":
     if not settings.gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
-    return _create_client(settings.gemini_api_key, settings.gemini_request_timeout_ms)
+    return _create_client(
+        settings.gemini_api_key,
+        timeout_ms if timeout_ms is not None else settings.gemini_request_timeout_ms,
+    )
 
 
 def _genai_types():
@@ -52,8 +55,17 @@ def _json_text(text: str | None) -> dict | list:
     return json.loads(cleaned) if cleaned else {}
 
 
-def _generate(contents, response_mime_type: str = "application/json"):
-    client = _client()
+def _generate(
+    contents,
+    response_mime_type: str = "application/json",
+    timeout_budget_ms: int | None = None,
+):
+    budget_ms = (
+        settings.gemini_request_timeout_ms
+        if timeout_budget_ms is None
+        else timeout_budget_ms
+    )
+    deadline = time.monotonic() + budget_ms / 1000
     types = _genai_types()
     last_error = None
     last_code = None
@@ -65,6 +77,16 @@ def _generate(contents, response_mime_type: str = "application/json"):
         model_unavailable = False
         provider_busy = False
         for attempt in range(2 if is_fallback else 1):
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                last_error = TimeoutError("Gemini request time budget exceeded.")
+                last_code = 504
+                logger.warning("Gemini request time budget exhausted before model %s.", model)
+                break
+
+            timeout_granularity_ms = min(1000, budget_ms)
+            request_timeout_ms = (remaining_ms // timeout_granularity_ms) * timeout_granularity_ms
+            client = _client(timeout_ms=request_timeout_ms or remaining_ms)
             started_at = time.perf_counter()
             try:
                 response = client.models.generate_content(
@@ -286,7 +308,8 @@ def transcribe_audio(audio: bytes, mime_type: str, language: str | None = None) 
     if language:
         prompt += f" The speaker is likely speaking {language}."
     contents = [types.Part.from_bytes(data=audio, mime_type=mime_type), types.Part.from_text(text=prompt)]
-    started_at = time.perf_counter()
+    budget_ms = settings.gemini_request_timeout_ms
+    started_at = time.monotonic()
     try:
         response = _client().models.generate_content(
             model="gemini-3.5-transcribe",
@@ -295,15 +318,19 @@ def transcribe_audio(audio: bytes, mime_type: str, language: str | None = None) 
         )
         logger.info(
             "Gemini transcription completed (duration_ms=%s).",
-            round((time.perf_counter() - started_at) * 1000),
+            round((time.monotonic() - started_at) * 1000),
         )
     except Exception as exc:
+        remaining_ms = budget_ms - round((time.monotonic() - started_at) * 1000)
+        if remaining_ms <= 0:
+            raise RuntimeError("The audio transcription service took too long. Please try again.") from exc
         logger.warning(
-            "Gemini transcription failed (error_type=%s, duration_ms=%s); trying translation-model fallback.",
+            "Gemini transcription failed (error_type=%s, duration_ms=%s); trying translation-model fallback with %s ms remaining.",
             type(exc).__name__,
-            round((time.perf_counter() - started_at) * 1000),
+            round((time.monotonic() - started_at) * 1000),
+            remaining_ms,
         )
-        response = _generate(contents, response_mime_type="text/plain")
+        response = _generate(contents, response_mime_type="text/plain", timeout_budget_ms=remaining_ms)
     return (response.text or "").strip()
 
 

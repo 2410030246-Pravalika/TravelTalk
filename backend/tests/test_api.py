@@ -189,6 +189,28 @@ class APIContractTests(unittest.TestCase):
             ["primary-model", "fallback-model"],
         )
 
+    def test_translation_fallbacks_share_the_configured_timeout_budget(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("503 UNAVAILABLE")
+        provider_error.code = 503
+        client = Mock()
+        client.models.generate_content.side_effect = provider_error
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            patch("app.services.ai.settings.gemini_request_timeout_ms", 1000),
+            patch("app.services.ai.time.monotonic", side_effect=[0.0, 0.0, 1.1]),
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "took too long"):
+                _generate("Translate hello")
+
+        client.models.generate_content.assert_called_once()
+
     def test_translation_endpoint_does_not_return_provider_error_payload(self):
         self.assertEqual(self.register().status_code, 201)
         provider_error = RuntimeError(
