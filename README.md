@@ -12,17 +12,30 @@ backend, which uses Gemini for AI features and MongoDB for account and travel da
   Lucide provide animation and icons.
 - **Backend:** Python 3.11+, FastAPI, Pydantic Settings, and Uvicorn provide the
   REST API and runtime configuration.
-- **AI and language services:** The Google GenAI SDK connects to Gemini for text
-  translation, image text extraction and translation, audio transcription, and
-  speech synthesis. Phrasebook translations try MyMemory first and use Gemini
-  for phrases it cannot translate. Speech synthesis also has a Google Translate
-  TTS fallback.
+- **AI and language services:** The Google GenAI SDK connects the backend to
+  Gemini. MyMemory supplies phrasebook translations, and Google Translate TTS
+  is available as a speech-synthesis fallback.
 - **Data and authentication:** MongoDB stores accounts, preferences, sessions,
   translation history, saved translations, phrasebook translations, and audio
   cache entries. PyMongo provides database access; `pwdlib` hashes passwords,
   and signed JWTs identify authenticated sessions.
 - **Hosting:** Vercel serves the Vite frontend and runs the FastAPI backend as
   separate services. `/api/` requests are routed to the backend.
+
+## AI features
+
+- **Text translation:** Gemini translates user text and returns the detected
+  language, transliteration when useful, and a travel-context tip.
+- **Photo translation:** Gemini reads text from uploaded sign or menu images,
+  identifies the language, and translates the extracted text. Images are
+  processed in memory and are not saved as public image files.
+- **Voice translation:** Gemini transcribes recorded speech. The transcript
+  can then be translated through the text-translation flow.
+- **Text-to-speech:** Gemini generates spoken audio on demand; Google Translate
+  TTS is used as a fallback. Audio results are cached by text and language.
+- **Phrasebook translation:** Bundled travel phrases are supplemented with
+  translations from MyMemory. Gemini fills phrases MyMemory cannot translate,
+  and successful results are cached in MongoDB.
 
 ## How it works
 
