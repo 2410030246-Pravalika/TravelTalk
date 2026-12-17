@@ -42,6 +42,16 @@ def _client(timeout_ms: int | None = None) -> "genai.Client":
     )
 
 
+def warmup_ai_client() -> None:
+    if not settings.gemini_api_key:
+        return
+    started_at = time.perf_counter()
+    _client()
+    duration_ms = round((time.perf_counter() - started_at) * 1000)
+    if duration_ms >= 1000:
+        logger.warning("Gemini client warmup took %s ms.", duration_ms)
+
+
 def _genai_types():
     from google.genai import types
 

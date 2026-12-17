@@ -71,6 +71,27 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(options.timeout, 1234)
         self.assertEqual(options.retry_options.attempts, 1)
 
+    def test_gemini_client_warmup_skips_when_api_key_is_missing(self):
+        from app.services.ai import warmup_ai_client
+
+        with (
+            patch("app.services.ai.settings.gemini_api_key", None),
+            patch("app.services.ai._client") as create_client,
+        ):
+            warmup_ai_client()
+
+        create_client.assert_not_called()
+
+    def test_application_startup_warms_gemini_client(self):
+        with patch("app.main.warmup_ai_client") as warmup:
+            async def run_lifespan():
+                async with app.router.lifespan_context(app):
+                    return
+
+            asyncio.run(run_lifespan())
+
+        warmup.assert_called_once()
+
     def test_translation_falls_back_only_when_primary_model_is_unavailable(self):
         from app.services.ai import _generate
 

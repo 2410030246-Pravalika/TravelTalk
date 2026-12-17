@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 import time
 import traceback
@@ -10,8 +11,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
 from app.routers import auth, library, profile, translation
+from app.services.ai import warmup_ai_client
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    warmup_ai_client()
+    yield
+
 
 app = FastAPI(
     title="TravelTalk API",
@@ -19,6 +28,7 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
+    lifespan=lifespan,
 )
 app.add_middleware(
     CORSMiddleware,
