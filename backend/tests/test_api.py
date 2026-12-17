@@ -53,15 +53,20 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_gemini_requests_have_bounded_timeout_and_no_retries(self):
-        from app.services.ai import _client
+        from app.services.ai import _client, _create_client
 
+        _create_client.cache_clear()
+        self.addCleanup(_create_client.cache_clear)
         with (
             patch("app.config.settings.gemini_api_key", "test-key"),
             patch("app.config.settings.gemini_request_timeout_ms", 1234),
             patch("google.genai.Client") as create_client,
         ):
-            _client()
+            first_client = _client()
+            second_client = _client()
 
+        self.assertIs(first_client, second_client)
+        create_client.assert_called_once()
         options = create_client.call_args.kwargs["http_options"]
         self.assertEqual(options.timeout, 1234)
         self.assertEqual(options.retry_options.attempts, 1)

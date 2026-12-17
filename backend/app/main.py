@@ -1,4 +1,5 @@
 import logging
+import time
 import traceback
 
 from fastapi import FastAPI, Request
@@ -30,9 +31,17 @@ app.add_middleware(
 
 @app.middleware("http")
 async def set_security_headers(request: Request, call_next):
+    started_at = time.perf_counter()
     response = await call_next(request)
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
+    logger.info(
+        "HTTP %s %s completed (status=%s, duration_ms=%s).",
+        request.method,
+        request.url.path,
+        response.status_code,
+        round((time.perf_counter() - started_at) * 1000),
+    )
     return response
 
 

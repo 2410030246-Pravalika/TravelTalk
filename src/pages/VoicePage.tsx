@@ -163,7 +163,7 @@ export function VoicePage() {
       ]);
 
       if (user?.voiceAutoPlay !== false) {
-        await speakText({
+        void speakText({
           text: res.translatedText,
           language: tgt,
           rate: user?.voiceRate || 1.0,

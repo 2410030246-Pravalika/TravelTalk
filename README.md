@@ -163,6 +163,14 @@ Optional feature variables:
 - `CORS_ORIGINS`: only needed if the API is called from a different origin;
   include the frontend origin in that case
 
+## Troubleshoot translation latency
+
+Backend logs include per-request HTTP durations and per-model Gemini durations,
+without logging translation text or credentials. In Vercel function logs, compare
+the `HTTP ... duration_ms` entry with `Gemini generation ... duration_ms` to
+distinguish provider latency from other API work. The `/api/health` endpoint
+does not check MongoDB connectivity.
+
 Do not configure `GEMINI_API_KEY`, database credentials, or signing secrets as
 frontend build variables. Vercel does not provision MongoDB; use MongoDB Atlas
 or another reachable MongoDB service. Set `MONGODB_URI` explicitly in the

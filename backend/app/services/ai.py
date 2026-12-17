@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import logging
 import re
@@ -18,19 +19,24 @@ LATIN_TARGET_LANGS = {"English", "French", "Spanish", "German", "Portuguese"}
 logger = logging.getLogger(__name__)
 
 
-def _client() -> "genai.Client":
-    if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+@lru_cache(maxsize=2)
+def _create_client(api_key: str, timeout_ms: int) -> "genai.Client":
     from google import genai
     types = _genai_types()
 
     return genai.Client(
-        api_key=settings.gemini_api_key,
+        api_key=api_key,
         http_options=types.HttpOptions(
-            timeout=settings.gemini_request_timeout_ms,
+            timeout=timeout_ms,
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
+
+
+def _client() -> "genai.Client":
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+    return _create_client(settings.gemini_api_key, settings.gemini_request_timeout_ms)
 
 
 def _genai_types():
@@ -59,16 +65,32 @@ def _generate(contents, response_mime_type: str = "application/json"):
         model_unavailable = False
         provider_busy = False
         for attempt in range(2 if is_fallback else 1):
+            started_at = time.perf_counter()
             try:
-                return client.models.generate_content(
+                response = client.models.generate_content(
                     model=model,
                     contents=contents,
                     config=types.GenerateContentConfig(response_mime_type=response_mime_type),
                 )
+                logger.info(
+                    "Gemini generation completed (model=%s, attempt=%s, duration_ms=%s).",
+                    model,
+                    attempt + 1,
+                    round((time.perf_counter() - started_at) * 1000),
+                )
+                return response
             except Exception as exc:
                 last_error = exc
                 code = getattr(exc, "code", None)
                 last_code = code
+                logger.warning(
+                    "Gemini generation failed (model=%s, attempt=%s, status=%s, error_type=%s, duration_ms=%s).",
+                    model,
+                    attempt + 1,
+                    code,
+                    type(exc).__name__,
+                    round((time.perf_counter() - started_at) * 1000),
+                )
                 message = str(exc).casefold()
                 deadline_exceeded = isinstance(exc, TimeoutError) or code == 504 or any(
                     marker in message
@@ -264,13 +286,23 @@ def transcribe_audio(audio: bytes, mime_type: str, language: str | None = None) 
     if language:
         prompt += f" The speaker is likely speaking {language}."
     contents = [types.Part.from_bytes(data=audio, mime_type=mime_type), types.Part.from_text(text=prompt)]
+    started_at = time.perf_counter()
     try:
         response = _client().models.generate_content(
             model="gemini-3.5-transcribe",
             contents=contents,
             config=types.GenerateContentConfig(response_mime_type="text/plain"),
         )
-    except Exception:
+        logger.info(
+            "Gemini transcription completed (duration_ms=%s).",
+            round((time.perf_counter() - started_at) * 1000),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Gemini transcription failed (error_type=%s, duration_ms=%s); trying translation-model fallback.",
+            type(exc).__name__,
+            round((time.perf_counter() - started_at) * 1000),
+        )
         response = _generate(contents, response_mime_type="text/plain")
     return (response.text or "").strip()
 
@@ -293,7 +325,11 @@ def synthesize_speech(text: str, language: str) -> tuple[str, str]:
     try:
         types = _genai_types()
         client = _client()
+    except Exception as exc:
+        logger.warning("Gemini speech client unavailable (%s); trying external TTS.", type(exc).__name__)
+    else:
         for model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+            started_at = time.perf_counter()
             try:
                 response = client.models.generate_content(
                     model=model,
@@ -305,11 +341,24 @@ def synthesize_speech(text: str, language: str) -> tuple[str, str]:
                         if part.inline_data and part.inline_data.data:
                             raw = part.inline_data.data
                             audio = raw if isinstance(raw, bytes) else base64.b64decode(raw)
+                            logger.info(
+                                "Gemini speech synthesis completed (model=%s, duration_ms=%s).",
+                                model,
+                                round((time.perf_counter() - started_at) * 1000),
+                            )
                             return base64.b64encode(audio).decode("ascii"), part.inline_data.mime_type or "audio/wav"
-            except Exception:
-                continue
-    except Exception:
-        pass
+                logger.warning(
+                    "Gemini speech model %s returned no audio (duration_ms=%s).",
+                    model,
+                    round((time.perf_counter() - started_at) * 1000),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Gemini speech model %s failed (error_type=%s, duration_ms=%s).",
+                    model,
+                    type(exc).__name__,
+                    round((time.perf_counter() - started_at) * 1000),
+                )
 
     lang_codes = {
         "English": "en", "Telugu": "te", "Hindi": "hi", "Tamil": "ta", "Kannada": "kn",
@@ -318,7 +367,9 @@ def synthesize_speech(text: str, language: str) -> tuple[str, str]:
         "Korean": "ko", "Chinese": "zh-CN", "Arabic": "ar", "Portuguese": "pt",
     }
     data = b""
-    for chunk in _split_text(text):
+    chunks = _split_text(text)
+    fallback_started_at = time.perf_counter()
+    for chunk in chunks:
         query = urllib.parse.urlencode({"ie": "UTF-8", "client": "tw-ob", "tl": lang_codes.get(language, "en"), "q": chunk})
         request = urllib.request.Request(
             f"https://translate.google.com/translate_tts?{query}",
@@ -328,4 +379,9 @@ def synthesize_speech(text: str, language: str) -> tuple[str, str]:
             data += response.read()
     if not data:
         raise RuntimeError("Speech synthesis did not return audio data.")
+    logger.info(
+        "External speech fallback completed (chunks=%s, duration_ms=%s).",
+        len(chunks),
+        round((time.perf_counter() - fallback_started_at) * 1000),
+    )
     return base64.b64encode(data).decode("ascii"), "audio/mpeg"
