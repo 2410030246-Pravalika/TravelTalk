@@ -49,7 +49,6 @@ backend, which uses Gemini for AI features and MongoDB for account and travel da
 - Node.js and npm
 - Python 3.11 or newer
 - MongoDB 7.0 or newer, locally or through MongoDB Atlas
-- MySQL 8.0 or newer only when importing existing MySQL data
 - A Gemini API key for AI translation, OCR, transcription, speech, and automatic
   phrasebook translations
 
