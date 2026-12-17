@@ -124,22 +124,6 @@ sent. Reset requests are limited to five per email address and client IP per
 `PASSWORD_RESET_RATE_WINDOW_MINUTES` can adjust those limits. The API creates
 its required MongoDB indexes automatically when it first connects.
 
-## Import existing MySQL data
-
-The importer reads the existing MySQL tables and writes to MongoDB while
-preserving numeric IDs. It embeds each user's one-to-one preferences in that
-user document. The MongoDB target must not already contain TravelTalk data.
-Keep the MySQL service and source URL available until the import is complete.
-
-```sh
-MYSQL_SOURCE_URL='mysql+pymysql://user:password@localhost:3306/traveltalk?charset=utf8mb4' MONGODB_URI='mongodb://localhost:27017' PYTHONPATH=backend backend/.venv/bin/python backend/migrate_mysql_to_mongodb.py --dry-run
-MYSQL_SOURCE_URL='mysql+pymysql://user:password@localhost:3306/traveltalk?charset=utf8mb4' MONGODB_URI='mongodb://localhost:27017' PYTHONPATH=backend backend/.venv/bin/python backend/migrate_mysql_to_mongodb.py
-```
-
-The first command reports the source row counts without writing. Review those
-counts, then run the second command once. The importer refuses to write if the
-target collections are already populated. Do not remove the MySQL source until
-the imported records have been verified.
 
 ## Run locally
 
