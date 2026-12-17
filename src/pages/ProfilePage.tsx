@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, Loader2, LogOut } from '../components/icons.tsx';
+import { AlertCircle, CheckCircle2, Loader2, LogOut, Trash2, X } from '../components/icons.tsx';
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AppShell } from '../components/AppShell.tsx';
@@ -8,7 +8,7 @@ import { apiFetch } from '../lib/api.ts';
 import { SUPPORTED_LANGUAGES } from '../shared/languages.ts';
 
 export function ProfilePage() {
-  const { user, setUser, logout } = useAuth();
+  const { user, setUser, logout, clearLocalAuth } = useAuth();
   const navigate = useNavigate();
 
   const [fullName, setFullName] = useState(user?.fullName || '');
@@ -31,6 +31,11 @@ export function ProfilePage() {
   const [savingPw, setSavingPw] = useState(false);
   const [pwMsg, setPwMsg] = useState('');
   const [pwErr, setPwErr] = useState('');
+
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,6 +108,31 @@ export function ProfilePage() {
   const handleLogout = async () => {
     await logout();
     navigate('/', { replace: true });
+  };
+
+  const closeDeleteDialog = () => {
+    if (deletingAccount) return;
+    setDeleteDialogOpen(false);
+    setDeletePassword('');
+    setDeleteError('');
+  };
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteError('');
+    setDeletingAccount(true);
+    try {
+      await apiFetch<{ message: string }>('/api/auth/account', {
+        method: 'DELETE',
+        body: JSON.stringify({ currentPassword: deletePassword }),
+      });
+      clearLocalAuth();
+      navigate('/', { replace: true });
+    } catch (err: unknown) {
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete your account.');
+    } finally {
+      setDeletingAccount(false);
+    }
   };
 
   return (
@@ -344,6 +374,124 @@ export function ProfilePage() {
           </button>
         </form>
       </div>
+
+      <section className="mt-6 rounded-3xl border border-red-200/80 bg-white p-6 sm:p-8">
+        <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2
+              className="text-xl font-semibold text-[#102D27]"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Delete Account
+            </h2>
+            <p className="mt-1 max-w-2xl text-sm text-[#777B78]">
+              Permanently remove your account, saved translations, and translation history.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteDialogOpen(true)}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-full border border-red-300 bg-white px-5 py-2.5 text-sm font-semibold text-red-700 transition-colors hover:bg-red-50"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            Delete Account
+          </button>
+        </div>
+      </section>
+
+      {deleteDialogOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#102D27]/55 p-4">
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-account-title"
+            onSubmit={handleDeleteAccount}
+            className="w-full max-w-md rounded-3xl border border-red-200 bg-white p-6 shadow-2xl sm:p-8"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2
+                  id="delete-account-title"
+                  className="text-2xl font-semibold text-[#102D27]"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  Permanently delete your account?
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={closeDeleteDialog}
+                disabled={deletingAccount}
+                aria-label="Close dialog"
+                className="rounded-full p-2 text-[#777B78] hover:bg-[#F7F5EF] disabled:opacity-50"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="mt-4 text-sm leading-6 text-[#777B78]">
+              This action is permanent and cannot be undone. Your account, saved translations,
+              preferences, and translation history will be deleted.
+            </p>
+
+            {deleteError && (
+              <div
+                role="alert"
+                className="mt-5 flex items-center gap-2 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <div className="mt-5">
+              <label
+                htmlFor="delete-account-password"
+                className="mb-1.5 block text-xs font-medium text-[#777B78]"
+              >
+                Enter your current password to continue
+              </label>
+              <input
+                id="delete-account-password"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={deletePassword}
+                onChange={(e) => {
+                  setDeletePassword(e.target.value);
+                  setDeleteError('');
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-[#173F35]/15 bg-[#F7F5EF]/45 px-3.5 py-2 text-sm text-[#102D27] focus:border-[#173F35] focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div className="mt-7 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={closeDeleteDialog}
+                disabled={deletingAccount}
+                className="rounded-full border border-[#173F35]/20 px-5 py-2.5 text-sm font-semibold text-[#102D27] hover:bg-[#F7F5EF] disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!deletePassword || deletingAccount}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-red-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {deletingAccount ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <span>Permanently Delete</span>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </AppShell>
   );
 }

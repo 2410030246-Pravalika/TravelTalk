@@ -30,6 +30,10 @@ class PasswordRequest(BaseModel):
     confirmPassword: str
 
 
+class DeleteAccountRequest(BaseModel):
+    currentPassword: str = Field(min_length=1)
+
+
 class ResetPasswordRequest(BaseModel):
     token: str
     newPassword: str

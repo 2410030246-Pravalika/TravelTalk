@@ -14,6 +14,7 @@ from app.dependencies import get_current_user
 from app.models import User
 from app.schemas import (
     ForgotPasswordRequest,
+    DeleteAccountRequest,
     LoginRequest,
     RegisterRequest,
     ResetPasswordRequest,
@@ -137,6 +138,33 @@ def logout(
         db.sessions.delete_one({"jti": jti, "user_id": user["id"]})
     response.delete_cookie("traveltalk_token", path="/", secure=settings.cookie_secure, httponly=True, samesite="lax")
     return {"success": True}
+
+
+@router.delete("/account")
+def delete_account(
+    payload: DeleteAccountRequest,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Database = Depends(get_db),
+):
+    if not verify_password(payload.currentPassword, user["password_hash"]):
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+
+    user_id = user["id"]
+    db.sessions.delete_many({"user_id": user_id})
+    db.password_resets.delete_many({"user_id": user_id})
+    db.translation_history.delete_many({"user_id": user_id})
+    db.saved_translations.delete_many({"user_id": user_id})
+    db.user_preferences.delete_many({"user_id": user_id})
+    db.users.delete_one({"id": user_id})
+    response.delete_cookie(
+        "traveltalk_token",
+        path="/",
+        secure=settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+    return {"message": "Your account has been permanently deleted."}
 
 
 @router.get("/me")

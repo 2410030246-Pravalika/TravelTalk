@@ -931,6 +931,78 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
         self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
 
+    def test_delete_account_removes_personal_data_and_preserves_shared_data(self):
+        registered = self.register()
+        self.assertEqual(registered.status_code, 201, registered.text)
+        user_id = registered.json()["user"]["id"]
+        now = datetime.now(timezone.utc)
+        self.database.sessions.insert_one({
+            "id": 1001,
+            "user_id": user_id,
+            "jti": "other-session",
+            "expires_at": now + timedelta(days=1),
+            "created_at": now,
+        })
+        self.database.password_resets.insert_one({
+            "id": 1001,
+            "user_id": user_id,
+            "token_hash": "user-reset-token",
+            "expires_at": now + timedelta(minutes=15),
+            "used": False,
+            "created_at": now,
+        })
+        self.database.translation_history.insert_one({"id": 1001, "user_id": user_id})
+        self.database.saved_translations.insert_one({"id": 1001, "user_id": user_id})
+        self.database.user_preferences.insert_one({"id": 1001, "user_id": user_id})
+        self.database.translation_history.insert_one({"id": 1002, "user_id": 999})
+        self.database.saved_translations.insert_one({"id": 1002, "user_id": 999})
+        self.database.travel_phrases.insert_one({"id": 1001, "phrase_key": "shared-phrase"})
+        self.database.tts_cache.insert_one({"cache_key": "shared-audio"})
+
+        response = self.client.request(
+            "DELETE",
+            "/api/auth/account",
+            json={"currentPassword": "TravelTalk123"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"message": "Your account has been permanently deleted."})
+        self.assertIsNone(self.database.users.find_one({"id": user_id}))
+        for collection in ("sessions", "password_resets", "translation_history", "saved_translations", "user_preferences"):
+            self.assertEqual(self.database[collection].count_documents({"user_id": user_id}), 0, collection)
+        self.assertEqual(self.database.translation_history.count_documents({"user_id": 999}), 1)
+        self.assertEqual(self.database.saved_translations.count_documents({"user_id": 999}), 1)
+        self.assertIsNotNone(self.database.travel_phrases.find_one({"phrase_key": "shared-phrase"}))
+        self.assertIsNotNone(self.database.tts_cache.find_one({"cache_key": "shared-audio"}))
+        self.assertIn("traveltalk_token", response.headers.get("set-cookie", ""))
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_delete_account_rejects_wrong_password_without_deleting_data(self):
+        registered = self.register()
+        user_id = registered.json()["user"]["id"]
+        self.database.translation_history.insert_one({"id": 1001, "user_id": user_id})
+
+        response = self.client.request(
+            "DELETE",
+            "/api/auth/account",
+            json={"currentPassword": "WrongPassword123"},
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"], "Current password is incorrect.")
+        self.assertIsNotNone(self.database.users.find_one({"id": user_id}))
+        self.assertEqual(self.database.translation_history.count_documents({"user_id": user_id}), 1)
+
+    def test_delete_account_requires_authentication(self):
+        response = self.client.request(
+            "DELETE",
+            "/api/auth/account",
+            json={"currentPassword": "TravelTalk123"},
+        )
+
+        self.assertEqual(response.status_code, 401, response.text)
+        self.assertIsNotNone(response.json().get("error"))
+
     def test_user_history_saved_records_preferences_and_isolation(self):
         self.assertEqual(self.register().status_code, 201)
         with patch(

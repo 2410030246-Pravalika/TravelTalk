@@ -25,6 +25,7 @@ interface AuthContextValue {
     acceptedTerms: boolean;
   }) => Promise<UserProfile>;
   logout: () => Promise<void>;
+  clearLocalAuth: () => void;
   refreshUser: () => Promise<void>;
   setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
 }
@@ -103,9 +104,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   }, []);
 
+  const clearLocalAuth = useCallback(() => {
+    setAuthToken(null);
+    setUser(null);
+  }, []);
+
   return (
     <AuthContext.Provider
-      value={{ user, loading, login, signup, logout, refreshUser, setUser }}
+      value={{ user, loading, login, signup, logout, clearLocalAuth, refreshUser, setUser }}
     >
       {children}
     </AuthContext.Provider>

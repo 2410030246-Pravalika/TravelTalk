@@ -266,6 +266,41 @@ app.post('/api/auth/logout', authenticateSession, (req: AuthenticatedRequest, re
   res.json({ success: true });
 });
 
+app.delete('/api/auth/account', authenticateSession, (req: AuthenticatedRequest, res) => {
+  try {
+    const currentPassword =
+      typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+    if (!currentPassword) {
+      res.status(400).json({ error: 'Please enter your current password.' });
+      return;
+    }
+
+    const userId = req.user!.id;
+    const account = db
+      .prepare('SELECT password_hash FROM users WHERE id = ?')
+      .get(userId) as { password_hash: string } | undefined;
+    if (!account || !verifyPassword(currentPassword, account.password_hash)) {
+      res.status(400).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const deleteAccount = db.transaction((id: number) => {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM translation_history WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM saved_translations WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    });
+    deleteAccount(userId);
+
+    clearSessionCookie(res);
+    res.json({ message: 'Your account has been permanently deleted.' });
+  } catch (err) {
+    console.error('Account deletion error:', err);
+    res.status(500).json({ error: 'Unable to delete your account right now. Please try again.' });
+  }
+});
+
 app.get('/api/auth/me', authenticateSession, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.user });
 });
