@@ -65,12 +65,18 @@ def _generate(
         if timeout_budget_ms is None
         else timeout_budget_ms
     )
-    deadline = time.monotonic() + budget_ms / 1000
+    setup_started_at = time.perf_counter()
     types = _genai_types()
+    client = _client(timeout_ms=budget_ms)
+    setup_duration_ms = round((time.perf_counter() - setup_started_at) * 1000)
+    if setup_duration_ms >= 1000:
+        logger.warning("Gemini client setup took %s ms.", setup_duration_ms)
+    deadline = time.monotonic() + budget_ms / 1000
     last_error = None
     last_code = None
     models = dict.fromkeys((settings.gemini_primary_model, settings.gemini_fallback_model))
     model_list = list(models)
+    first_attempt = True
     for model_index, model in enumerate(model_list):
         is_fallback = model_index == len(model_list) - 1
         deadline_exceeded = False
@@ -86,7 +92,10 @@ def _generate(
 
             timeout_granularity_ms = min(1000, budget_ms)
             request_timeout_ms = (remaining_ms // timeout_granularity_ms) * timeout_granularity_ms
-            client = _client(timeout_ms=request_timeout_ms or remaining_ms)
+            if first_attempt:
+                first_attempt = False
+            else:
+                client = _client(timeout_ms=request_timeout_ms or remaining_ms)
             started_at = time.perf_counter()
             try:
                 response = client.models.generate_content(
@@ -94,12 +103,14 @@ def _generate(
                     contents=contents,
                     config=types.GenerateContentConfig(response_mime_type=response_mime_type),
                 )
-                logger.info(
-                    "Gemini generation completed (model=%s, attempt=%s, duration_ms=%s).",
-                    model,
-                    attempt + 1,
-                    round((time.perf_counter() - started_at) * 1000),
-                )
+                duration_ms = round((time.perf_counter() - started_at) * 1000)
+                if duration_ms >= 1000:
+                    logger.warning(
+                        "Gemini generation completed slowly (model=%s, attempt=%s, duration_ms=%s).",
+                        model,
+                        attempt + 1,
+                        duration_ms,
+                    )
                 return response
             except Exception as exc:
                 last_error = exc
@@ -309,9 +320,10 @@ def transcribe_audio(audio: bytes, mime_type: str, language: str | None = None) 
         prompt += f" The speaker is likely speaking {language}."
     contents = [types.Part.from_bytes(data=audio, mime_type=mime_type), types.Part.from_text(text=prompt)]
     budget_ms = settings.gemini_request_timeout_ms
+    client = _client()
     started_at = time.monotonic()
     try:
-        response = _client().models.generate_content(
+        response = client.models.generate_content(
             model="gemini-3.5-transcribe",
             contents=contents,
             config=types.GenerateContentConfig(response_mime_type="text/plain"),

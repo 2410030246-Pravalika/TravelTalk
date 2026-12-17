@@ -211,6 +211,31 @@ class APIContractTests(unittest.TestCase):
 
         client.models.generate_content.assert_called_once()
 
+    def test_slow_gemini_setup_does_not_consume_request_timeout_budget(self):
+        from app.services.ai import _generate
+
+        fake_time = [0.0]
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.return_value = response
+
+        def initialize_types():
+            fake_time[0] = 15.0
+            return Mock()
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types", side_effect=initialize_types),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            patch("app.services.ai.settings.gemini_request_timeout_ms", 1000),
+            patch("app.services.ai.time.monotonic", side_effect=lambda: fake_time[0]),
+        ):
+            result = _generate("Translate hello")
+
+        self.assertIs(result, response)
+        client.models.generate_content.assert_called_once()
+
     def test_translation_endpoint_does_not_return_provider_error_payload(self):
         self.assertEqual(self.register().status_code, 201)
         provider_error = RuntimeError(

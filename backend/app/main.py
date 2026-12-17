@@ -35,13 +35,15 @@ async def set_security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
-    logger.info(
-        "HTTP %s %s completed (status=%s, duration_ms=%s).",
-        request.method,
-        request.url.path,
-        response.status_code,
-        round((time.perf_counter() - started_at) * 1000),
-    )
+    duration_ms = round((time.perf_counter() - started_at) * 1000)
+    if duration_ms >= 1000:
+        logger.warning(
+            "Slow HTTP %s %s (status=%s, duration_ms=%s).",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
     return response
 
 
