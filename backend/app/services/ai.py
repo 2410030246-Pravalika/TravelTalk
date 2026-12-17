@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
+import time
 import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING
@@ -51,37 +52,53 @@ def _generate(contents, response_mime_type: str = "application/json"):
     last_error = None
     last_code = None
     models = dict.fromkeys((settings.gemini_primary_model, settings.gemini_fallback_model))
-    for model in models:
-        try:
-            return client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(response_mime_type=response_mime_type),
-            )
-        except Exception as exc:
-            last_error = exc
-            code = getattr(exc, "code", None)
-            last_code = code
-            message = str(exc).casefold()
-            deadline_exceeded = isinstance(exc, TimeoutError) or code == 504 or any(
-                marker in message
-                for marker in ("deadline_exceeded", "deadline expired", "timed out")
-            )
-            model_unavailable = code == 404 or (
-                code == 400
-                and "model" in message
-                and any(phrase in message for phrase in ("not found", "not supported", "unknown"))
-            )
-            provider_busy = code in {429, 500, 502, 503}
-            if deadline_exceeded or model == settings.gemini_fallback_model or not (
-                model_unavailable or provider_busy
-            ):
+    model_list = list(models)
+    for model_index, model in enumerate(model_list):
+        is_fallback = model_index == len(model_list) - 1
+        model_unavailable = False
+        provider_busy = False
+        for attempt in range(2 if is_fallback else 1):
+            try:
+                return client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(response_mime_type=response_mime_type),
+                )
+            except Exception as exc:
+                last_error = exc
+                code = getattr(exc, "code", None)
+                last_code = code
+                message = str(exc).casefold()
+                deadline_exceeded = isinstance(exc, TimeoutError) or code == 504 or any(
+                    marker in message
+                    for marker in ("deadline_exceeded", "deadline expired", "timed out")
+                )
+                model_unavailable = code == 404 or (
+                    code == 400
+                    and "model" in message
+                    and any(phrase in message for phrase in ("not found", "not supported", "unknown"))
+                )
+                provider_busy = code in {429, 500, 502, 503}
+                if deadline_exceeded:
+                    break
+                if is_fallback and attempt == 0 and code in {500, 502, 503}:
+                    logger.warning(
+                        "Gemini fallback model %s returned provider status %s; retrying once.",
+                        model,
+                        code,
+                    )
+                    time.sleep(0.5)
+                    continue
+                if not is_fallback and (model_unavailable or provider_busy):
+                    logger.warning(
+                        "Gemini model %s returned provider status %s; trying the fallback model.",
+                        model,
+                        code,
+                    )
+                    break
                 break
-            logger.warning(
-                "Gemini model %s returned provider status %s; trying the fallback model.",
-                model,
-                code,
-            )
+        if not is_fallback and not (model_unavailable or provider_busy):
+            break
     if isinstance(last_error, TimeoutError) or last_code == 504:
         message = "The AI service took too long to respond. Please try again."
     elif last_code in {429, 500, 502, 503}:

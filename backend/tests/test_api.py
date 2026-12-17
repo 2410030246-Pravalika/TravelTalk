@@ -111,13 +111,39 @@ class APIContractTests(unittest.TestCase):
         self.assertIs(result, response)
         self.assertEqual(client.models.generate_content.call_count, 2)
 
+    def test_translation_retries_fallback_once_after_transient_provider_error(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("503 UNAVAILABLE: temporary overload details")
+        provider_error.code = 503
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.side_effect = [provider_error, provider_error, response]
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            patch("app.services.ai.time.sleep") as sleep,
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            result = _generate("Translate hello")
+
+        self.assertIs(result, response)
+        self.assertEqual(
+            [call.kwargs["model"] for call in client.models.generate_content.call_args_list],
+            ["primary-model", "fallback-model", "fallback-model"],
+        )
+        sleep.assert_called_once_with(0.5)
+
     def test_translation_returns_safe_message_when_both_models_are_overloaded(self):
         from app.services.ai import _generate
 
         provider_error = RuntimeError("503 UNAVAILABLE: temporary overload details")
         provider_error.code = 503
         client = Mock()
-        client.models.generate_content.side_effect = [provider_error, provider_error]
+        client.models.generate_content.side_effect = [provider_error, provider_error, provider_error]
 
         with (
             patch("app.services.ai._client", return_value=client),
@@ -130,7 +156,7 @@ class APIContractTests(unittest.TestCase):
                 _generate("Translate hello")
 
         self.assertNotIn("temporary overload details", str(raised.exception))
-        self.assertEqual(client.models.generate_content.call_count, 2)
+        self.assertEqual(client.models.generate_content.call_count, 3)
 
     def test_translation_does_not_wait_for_fallback_after_provider_timeout(self):
         from app.services.ai import _generate
