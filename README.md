@@ -1,7 +1,48 @@
 # TravelTalk
 
-TravelTalk keeps its existing React/Vite interface and uses a FastAPI backend with
-MongoDB for account and travel data.
+TravelTalk is a travel-focused translation app for text, spoken audio, and photos
+of signs or menus. It also includes a multilingual phrasebook, saved translations,
+and personal translation history. The React frontend communicates with a FastAPI
+backend, which uses Gemini for AI features and MongoDB for account and travel data.
+
+## Technologies
+
+- **Frontend:** React 19 and TypeScript, built and served with Vite. React Router
+  handles page navigation, Tailwind CSS styles the interface, and Motion and
+  Lucide provide animation and icons.
+- **Backend:** Python 3.11+, FastAPI, Pydantic Settings, and Uvicorn provide the
+  REST API and runtime configuration.
+- **AI and language services:** The Google GenAI SDK connects to Gemini for text
+  translation, image text extraction and translation, audio transcription, and
+  speech synthesis. Phrasebook translations try MyMemory first and use Gemini
+  for phrases it cannot translate. Speech synthesis also has a Google Translate
+  TTS fallback.
+- **Data and authentication:** MongoDB stores accounts, preferences, sessions,
+  translation history, saved translations, phrasebook translations, and audio
+  cache entries. PyMongo provides database access; `pwdlib` hashes passwords,
+  and signed JWTs identify authenticated sessions.
+- **Hosting:** Vercel serves the Vite frontend and runs the FastAPI backend as
+  separate services. `/api/` requests are routed to the backend.
+
+## How it works
+
+1. The browser loads the React single-page app. Public pages and authenticated
+   tools are routed by React Router; the frontend sends API requests to the
+   same-origin `/api/` path.
+2. FastAPI validates each request and checks the user's session for protected
+   features. For text translation it calls Gemini and returns the translation,
+   detected language, transliteration, and a travel-context tip.
+3. Voice translation sends recorded audio to the transcription endpoint, then
+   translates the transcript. Speech playback is generated on demand and cached
+   by text and language. Image scanning sends the uploaded image for text
+   extraction and translation; the original image is processed in memory rather
+   than saved as public image storage.
+4. The phrasebook starts with bundled travel phrases. Missing translations are
+   requested from MyMemory, with Gemini used for phrases MyMemory does not
+   provide; successful results are cached in MongoDB. Authenticated users can
+   save translations and view or manage their own history and preferences.
+5. In production, Vercel routes `/api/` calls to FastAPI and serves the frontend
+   for the remaining paths, allowing React Router to handle direct page URLs.
 
 ## Requirements
 
