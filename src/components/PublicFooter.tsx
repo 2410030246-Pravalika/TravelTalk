@@ -24,9 +24,6 @@ export function PublicFooter() {
           <Link to="/about#privacy" className="hover:text-[#102D27] transition-colors whitespace-nowrap">
             Privacy
           </Link>
-          <Link to="/about#contact" className="hover:text-[#102D27] transition-colors whitespace-nowrap">
-            Contact
-          </Link>
         </nav>
 
         <p className="text-xs text-[#777B78] tabular-nums">
