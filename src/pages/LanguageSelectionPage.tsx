@@ -1,7 +1,8 @@
-import { AlertCircle, Check, Globe2, Loader2 } from '../components/icons.tsx';
+import { AlertCircle, Globe2, Loader2 } from '../components/icons.tsx';
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { BrandLogo } from '../components/BrandLogo.tsx';
+import { LanguageSelect } from '../components/LanguageSelect.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { SUPPORTED_LANGUAGES } from '../shared/languages.ts';
@@ -9,25 +10,47 @@ import { SUPPORTED_LANGUAGES } from '../shared/languages.ts';
 export function LanguageSelectionPage() {
   const { user, setUser } = useAuth();
   const navigate = useNavigate();
-  const [selectedLanguage, setSelectedLanguage] = useState('en');
+  const [sourceLanguage, setSourceLanguage] = useState(
+    user?.preferredLanguage ? user.preferredSourceLang : ''
+  );
+  const [targetLanguage, setTargetLanguage] = useState(
+    user?.preferredLanguage ? user.preferredTargetLang : ''
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
   const handleContinue = async () => {
+    if (!sourceLanguage || !targetLanguage) {
+      setError('Select both languages to continue.');
+      return;
+    }
+    if (sourceLanguage === targetLanguage) {
+      setError('Choose different languages for “I speak” and “Translate to”.');
+      return;
+    }
+    const targetLanguageOption = SUPPORTED_LANGUAGES.find(
+      (language) => language.name === targetLanguage
+    );
+    if (!targetLanguageOption) {
+      setError('Select a supported target language.');
+      return;
+    }
+
     setSaving(true);
     setError('');
     try {
       const response = await apiFetch<{ user: NonNullable<typeof user> }>('/api/profile', {
         method: 'PATCH',
         body: JSON.stringify({
-          preferredLanguage: selectedLanguage,
-          preferredSourceLang: 'English',
+          preferredLanguage: targetLanguageOption.code,
+          preferredSourceLang: sourceLanguage,
+          preferredTargetLang: targetLanguage,
         }),
       });
       setUser(response.user);
       navigate('/dashboard', { replace: true });
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save your language. Please try again.');
+      setError(err instanceof Error ? err.message : 'Unable to save your languages. Please try again.');
     } finally {
       setSaving(false);
     }
@@ -49,10 +72,10 @@ export function LanguageSelectionPage() {
               className="mt-5 text-2xl font-semibold tracking-tight sm:text-3xl"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              Choose your preferred language
+              Set your travel languages
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#777B78]">
-              We’ll use this as your default translation language. You can change it anytime in Profile &amp; Settings.
+              We'll pre-select this pair in Translator, Voice, and Scan. You can change it anytime in Profile &amp; Settings.
             </p>
           </div>
 
@@ -66,46 +89,50 @@ export function LanguageSelectionPage() {
             </div>
           )}
 
-          <fieldset className="mx-auto mt-8 grid max-w-xl grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
-            <legend className="sr-only">Select one preferred language</legend>
-            {SUPPORTED_LANGUAGES.map((language) => {
-              const selected = selectedLanguage === language.code;
-              return (
-                <label
-                  key={language.code}
-                  className={`flex min-h-[76px] cursor-pointer items-center justify-between rounded-2xl border px-4 py-3 transition-colors sm:px-5 ${
-                    selected
-                      ? 'border-[#173F35] bg-[#DCE8DF]/55 ring-1 ring-[#173F35]/20'
-                      : 'border-[#173F35]/15 bg-white hover:bg-[#F7F5EF]/70'
-                  }`}
-                >
-                  <span className="flex items-center gap-3">
-                    <input
-                      type="radio"
-                      name="preferred-language"
-                      value={language.code}
-                      checked={selected}
-                      onChange={() => setSelectedLanguage(language.code)}
-                      className="h-4 w-4 accent-[#173F35]"
-                    />
-                    <span>
-                      <span className="block text-sm font-semibold">{language.name}</span>
-                      <span className="mt-0.5 block text-base text-[#777B78]" lang={language.bcp47}>
-                        {language.nativeName}
-                      </span>
-                    </span>
-                  </span>
-                  {selected && <Check className="h-5 w-5 text-[#173F35]" aria-hidden="true" />}
-                </label>
-              );
-            })}
-          </fieldset>
+          <div className="mx-auto mt-8 grid max-w-2xl grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="rounded-2xl border border-[#173F35]/15 bg-[#F7F5EF]/50 p-4 sm:p-5">
+              <LanguageSelect
+                id="onboarding-source-language"
+                label="I speak"
+                value={sourceLanguage}
+                placeholder="Select a language"
+                onChange={(language) => {
+                  setSourceLanguage(language);
+                  setError('');
+                }}
+              />
+            </div>
+            <div className="rounded-2xl border border-[#173F35]/15 bg-[#F7F5EF]/50 p-4 sm:p-5">
+              <LanguageSelect
+                id="onboarding-target-language"
+                label="Translate to"
+                value={targetLanguage}
+                placeholder="Select a language"
+                onChange={(language) => {
+                  setTargetLanguage(language);
+                  setError('');
+                }}
+              />
+            </div>
+          </div>
+
+          {sourceLanguage && targetLanguage && sourceLanguage === targetLanguage && (
+            <p className="mx-auto mt-4 max-w-2xl text-sm text-[#B85E3B]" role="alert">
+              Choose different languages for “I speak” and “Translate to”.
+            </p>
+          )}
 
           <div className="mx-auto mt-8 max-w-xl">
             <button
               type="button"
               onClick={() => void handleContinue()}
-              disabled={saving || !user}
+              disabled={
+                saving ||
+                !user ||
+                !sourceLanguage ||
+                !targetLanguage ||
+                sourceLanguage === targetLanguage
+              }
               className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#102D27] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#173F35] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saving ? (

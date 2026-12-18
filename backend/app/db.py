@@ -18,7 +18,15 @@ def get_mongo_client() -> MongoClient:
     if _client is None:
         with _client_lock:
             if _client is None:
-                _client = MongoClient(settings.mongodb_uri, appname="TravelTalk")
+                _client = MongoClient(
+                    settings.mongodb_uri,
+                    appname="TravelTalk",
+                    # Interactive API requests should fail promptly when the remote database is unreachable.
+                    serverSelectionTimeoutMS=5_000,
+                    connectTimeoutMS=5_000,
+                    # These API reads and writes are short OLTP operations, not long-running analytics.
+                    timeoutMS=5_000,
+                )
     return _client
 
 

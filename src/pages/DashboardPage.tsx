@@ -11,7 +11,7 @@ import {
   Mic,
   Trash2,
 } from '../components/icons.tsx';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/AppShell.tsx';
 import { AudioPlayButton } from '../components/AudioPlayButton.tsx';
@@ -87,6 +87,7 @@ export function DashboardPage() {
   const [quickLoading, setQuickLoading] = useState(false);
   const [quickError, setQuickError] = useState('');
   const [quickSaved, setQuickSaved] = useState(false);
+  const quickRequestRef = useRef<AbortController | null>(null);
 
   const refreshSummary = useCallback(async () => {
     try {
@@ -128,6 +129,7 @@ export function DashboardPage() {
       });
     return () => {
       active = false;
+      quickRequestRef.current?.abort();
       stopSpeaking();
     };
   }, []);
@@ -160,14 +162,17 @@ export function DashboardPage() {
     }
   };
 
-  const handleQuickTranslate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const translateQuick = async (text: string, source: string, target: string) => {
     setQuickError('');
     setQuickSaved(false);
-    if (!quickText.trim()) {
+    setQuickResult(null);
+    if (!text.trim()) {
       setQuickError('Enter a short phrase to translate.');
       return;
     }
+    quickRequestRef.current?.abort();
+    const request = new AbortController();
+    quickRequestRef.current = request;
     setQuickLoading(true);
     try {
       const res = await apiFetch<{
@@ -181,12 +186,14 @@ export function DashboardPage() {
       }>('/api/translate', {
         method: 'POST',
         body: JSON.stringify({
-          text: quickText.trim(),
-          sourceLang,
-          targetLang,
-          mode: 'text',
+          text: text.trim(),
+          sourceLang: source,
+          targetLang: target,
+          mode: 'quick',
         }),
+        signal: request.signal,
       });
+      if (request.signal.aborted) return;
       if (!res.translatedText) {
         throw new Error('Translation returned an empty response. Please try again.');
       }
@@ -197,10 +204,10 @@ export function DashboardPage() {
       setRecentTranslations((prev) => [
         {
           id: res.id || Date.now(),
-          originalText: res.originalText || quickText.trim(),
+          originalText: res.originalText || text.trim(),
           translatedText: res.translatedText,
-          sourceLang: res.sourceLang || sourceLang,
-          targetLang: res.targetLang || targetLang,
+          sourceLang: res.sourceLang || source,
+          targetLang: res.targetLang || target,
           transliteration: res.transliteration || '',
           mode: 'text',
           createdAt: res.createdAt || new Date().toISOString(),
@@ -209,10 +216,40 @@ export function DashboardPage() {
       ]);
       setHistoryCount((c) => c + 1);
     } catch (err: unknown) {
+      if (request.signal.aborted) return;
       setQuickError(err instanceof Error ? err.message : 'Translation failed.');
     } finally {
-      setQuickLoading(false);
+      if (quickRequestRef.current === request) {
+        quickRequestRef.current = null;
+        setQuickLoading(false);
+      }
     }
+  };
+
+  const handleQuickTranslate = (e: React.FormEvent) => {
+    e.preventDefault();
+    void translateQuick(quickText.trim(), sourceLang, targetLang);
+  };
+
+  const handleQuickLanguageChange = (language: string, isSource: boolean) => {
+    const nextSource = isSource ? language : sourceLang;
+    const nextTarget = isSource ? targetLang : language;
+    if (isSource) setSourceLang(language);
+    else setTargetLang(language);
+    setQuickResult(null);
+    setQuickError('');
+    setQuickSaved(false);
+    if (quickText.trim()) void translateQuick(quickText.trim(), nextSource, nextTarget);
+  };
+
+  const handleQuickTextChange = (text: string) => {
+    setQuickText(text);
+    setQuickResult(null);
+    setQuickError('');
+    setQuickSaved(false);
+    quickRequestRef.current?.abort();
+    quickRequestRef.current = null;
+    setQuickLoading(false);
   };
 
   const handleSaveQuick = async () => {
@@ -346,14 +383,14 @@ export function DashboardPage() {
                 id="dash-source"
                 label="From"
                 value={sourceLang}
-                onChange={setSourceLang}
+                onChange={(language) => handleQuickLanguageChange(language, true)}
                 includeAutoDetect
               />
               <LanguageSelect
                 id="dash-target"
                 label="To"
                 value={targetLang}
-                onChange={setTargetLang}
+                onChange={(language) => handleQuickLanguageChange(language, false)}
               />
             </div>
 
@@ -361,7 +398,7 @@ export function DashboardPage() {
               <input
                 type="text"
                 value={quickText}
-                onChange={(e) => setQuickText(e.target.value)}
+                onChange={(e) => handleQuickTextChange(e.target.value)}
                 placeholder="Type a phrase, e.g., Where is the nearest train station?"
                 className="flex-1 min-h-[46px] rounded-xl border border-[#173F35]/15 bg-[#F7F5EF]/50 px-4 py-2.5 text-sm text-[#102D27] focus:border-[#173F35] focus:bg-white focus:outline-none"
               />

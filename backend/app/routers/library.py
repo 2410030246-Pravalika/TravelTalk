@@ -1,9 +1,7 @@
 import hashlib
-import json
 import logging
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pymongo.database import Database
@@ -16,12 +14,10 @@ from app.models import User
 from app.schemas import SavedTranslationRequest
 from app.serializers import serialize_history, serialize_saved
 from app.services.ai import translate_phrase_batch, translate_phrase_batch_mymemory
+from app.services.phrasebook import BASE_PHRASES
 
 router = APIRouter(tags=["history and phrasebook"])
 logger = logging.getLogger(__name__)
-
-with Path(__file__).resolve().parents[1].joinpath("phrase_seed.json").open(encoding="utf-8") as seed_file:
-    BASE_PHRASES = json.load(seed_file)
 
 
 def _phrase_key(category: str, language: str, original: str) -> str:

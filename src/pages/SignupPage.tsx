@@ -61,7 +61,7 @@ export function SignupPage() {
         confirmPassword,
         acceptedTerms,
       });
-      setSuccess('Account created. Choose your preferred language to continue...');
+      setSuccess('Account created. Set your travel languages to continue...');
       navigate('/select-language', { replace: true });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to create account right now.');

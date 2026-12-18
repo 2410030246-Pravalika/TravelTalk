@@ -13,7 +13,14 @@ from app.dependencies import get_current_user
 from app.models import User
 from app.schemas import TTSRequest, TranslationRequest
 from app.serializers import iso
-from app.services.ai import scan_image, synthesize_speech, transcribe_audio, translate_text
+from app.services.ai import (
+    scan_image,
+    synthesize_speech,
+    transcribe_audio,
+    translate_known_text,
+    translate_text,
+    translate_text_with_mymemory,
+)
 
 router = APIRouter(tags=["translation and voice"])
 logger = logging.getLogger(__name__)
@@ -90,19 +97,58 @@ def translate(
         raise HTTPException(status_code=400, detail="Please select a valid target language.")
     if source_lang != "Auto-detect" and source_lang not in SUPPORTED_LANGUAGES:
         raise HTTPException(status_code=400, detail="Please select a valid source language.")
+    context = "Spoken traveler conversation" if payload.mode == "voice" else "Travel communication"
+    fast_mode = payload.mode in {"quick", "voice"}
     try:
-        result = translate_text(
-            text,
-            source_lang,
-            target_lang,
-            "Spoken traveler conversation" if payload.mode == "voice" else "Travel communication",
-        )
+        if fast_mode:
+            result = translate_known_text(text, source_lang, target_lang)
+            if not result:
+                try:
+                    result = translate_text_with_mymemory(text, source_lang, target_lang)
+                except Exception as exc:
+                    logger.warning("Quick translation provider failed (%s).", type(exc).__name__)
+                    result = None
+            if not result:
+                result = translate_text(
+                    text,
+                    source_lang,
+                    target_lang,
+                    context,
+                    timeout_budget_ms=10_000,
+                    quick_mode=True,
+                )
+        else:
+            result = translate_text(text, source_lang, target_lang, context)
     except Exception as exc:
-        logger.warning("Translation request failed (%s).", type(exc).__name__)
-        raise HTTPException(
-            status_code=503,
-            detail="The translation service is temporarily unavailable. Please try again shortly.",
-        ) from exc
+        if fast_mode:
+            label = "Voice" if payload.mode == "voice" else "Quick"
+            try:
+                result = translate_text(
+                    text,
+                    source_lang,
+                    target_lang,
+                    context,
+                    timeout_budget_ms=10_000,
+                    quick_mode=True,
+                    fallback_only=True,
+                )
+                logger.warning("%s translation used the fallback Gemini model after %s.", label, type(exc).__name__)
+            except Exception as fallback_exc:
+                logger.warning(
+                    "%s translation failed after provider fallbacks (%s).",
+                    label,
+                    type(fallback_exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="The translation service is temporarily unavailable. Please try again shortly.",
+                ) from fallback_exc
+        else:
+            logger.warning("Translation request failed (%s).", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="The translation service is temporarily unavailable. Please try again shortly.",
+            ) from exc
 
     detected = str(result.get("detectedLanguage") or "").strip()
     resolved_source = detected if source_lang == "Auto-detect" or (

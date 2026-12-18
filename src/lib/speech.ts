@@ -74,15 +74,16 @@ async function getVoicesReady(): Promise<SpeechSynthesisVoice[]> {
   if (existing.length > 0) return existing;
 
   return new Promise((resolve) => {
-    const timer = window.setTimeout(() => {
-      resolve(window.speechSynthesis.getVoices());
-    }, 450);
-
+    let timer: number;
     const onChanged = () => {
       window.clearTimeout(timer);
       window.speechSynthesis.removeEventListener?.('voiceschanged', onChanged);
       resolve(window.speechSynthesis.getVoices());
     };
+    timer = window.setTimeout(() => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', onChanged);
+      resolve(window.speechSynthesis.getVoices());
+    }, 450);
     window.speechSynthesis.addEventListener?.('voiceschanged', onChanged);
   });
 }
@@ -176,6 +177,14 @@ export async function speakText(params: {
   emitSnapshot({ key: playbackKey, status: 'loading' });
 
   try {
+    await speakWithBrowserSynthesis(safeText, language, rate, seq, playbackKey);
+    return;
+  } catch {
+    if (playbackSeq !== seq) return;
+    emitSnapshot({ key: playbackKey, status: 'loading' });
+  }
+
+  try {
     const res = await apiFetch<{ audioBase64: string; mimeType: string }>('/api/tts', {
       method: 'POST',
       body: JSON.stringify({ text: safeText.slice(0, 1000), language }),
@@ -226,13 +235,9 @@ export async function speakText(params: {
     });
   } catch (err) {
     if (playbackSeq !== seq) return;
-    try {
-      await speakWithBrowserSynthesis(safeText, language, rate, seq, playbackKey);
-    } catch (fallbackErr) {
-      if (playbackSeq === seq) {
-        emitSnapshot({ key: null, status: 'idle' });
-      }
-      throw fallbackErr || err;
+    if (playbackSeq === seq) {
+      emitSnapshot({ key: null, status: 'idle' });
     }
+    throw err;
   }
 }

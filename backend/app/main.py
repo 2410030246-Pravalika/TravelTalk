@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pymongo.errors import PyMongoError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
@@ -70,6 +71,15 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
     if message.startswith("Value error, "):
         message = message.removeprefix("Value error, ")
     return JSONResponse(status_code=422, content={"error": message})
+
+
+@app.exception_handler(PyMongoError)
+async def database_exception_handler(_request: Request, exc: PyMongoError):
+    logger.warning("Database operation failed (%s).", type(exc).__name__)
+    return JSONResponse(
+        status_code=503,
+        content={"error": "The database is temporarily unavailable. Please try again shortly."},
+    )
 
 
 @app.exception_handler(Exception)

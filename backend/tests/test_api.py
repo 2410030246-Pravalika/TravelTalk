@@ -2,6 +2,7 @@ import asyncio
 import unittest
 import os
 import base64
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
@@ -13,8 +14,9 @@ os.environ.setdefault("JWT_SECRET", "test-only-secret-that-is-long-enough-123456
 os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
 
 from app.main import app, unexpected_exception_handler
-from app.db import ensure_indexes, get_db
+from app.db import ensure_indexes, get_db, get_mongo_client
 from app.security import hash_token
+from pymongo.errors import ServerSelectionTimeoutError
 
 
 class APIContractTests(unittest.TestCase):
@@ -52,7 +54,41 @@ class APIContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
-    def test_gemini_requests_have_bounded_timeout_and_no_retries(self):
+    def test_mongo_client_fails_fast_for_unavailable_remote_database(self):
+        with (
+            patch("app.db._client", None),
+            patch("app.db.MongoClient") as create_client,
+        ):
+            client = get_mongo_client()
+
+        self.assertIs(client, create_client.return_value)
+        self.assertEqual(create_client.call_args.kwargs["serverSelectionTimeoutMS"], 5_000)
+        self.assertEqual(create_client.call_args.kwargs["connectTimeoutMS"], 5_000)
+        self.assertEqual(create_client.call_args.kwargs["timeoutMS"], 5_000)
+
+    def test_database_connection_errors_return_a_retryable_response(self):
+        def unavailable_database():
+            raise ServerSelectionTimeoutError("private connection details")
+
+        with self.assertLogs("app.main", level="WARNING") as captured:
+            with patch.dict(app.dependency_overrides, {get_db: unavailable_database}):
+                response = self.client.post(
+                    "/api/auth/login",
+                    json={
+                        "email": "nobody@example.invalid",
+                        "password": "test-only-password",
+                        "rememberMe": False,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {"error": "The database is temporarily unavailable. Please try again shortly."},
+        )
+        self.assertNotIn("private connection details", captured.output[0])
+
+    def test_gemini_request_timeout_respects_provider_minimum_and_disables_retries(self):
         from app.services.ai import _client, _create_client
 
         _create_client.cache_clear()
@@ -68,7 +104,7 @@ class APIContractTests(unittest.TestCase):
         self.assertIs(first_client, second_client)
         create_client.assert_called_once()
         options = create_client.call_args.kwargs["http_options"]
-        self.assertEqual(options.timeout, 1234)
+        self.assertEqual(options.timeout, 10_000)
         self.assertEqual(options.retry_options.attempts, 1)
 
     def test_gemini_client_warmup_skips_when_api_key_is_missing(self):
@@ -115,6 +151,144 @@ class APIContractTests(unittest.TestCase):
             ["primary-model", "fallback-model"],
         )
         genai_types.assert_called_once()
+
+    def test_translation_reuses_warmed_client_without_short_request_deadline(self):
+        from app.services.ai import _generate
+
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.return_value = response
+        genai_types = Mock()
+        genai_types.GenerateContentConfig.side_effect = lambda **kwargs: SimpleNamespace(**kwargs)
+
+        with (
+            patch("app.services.ai._client", return_value=client) as get_client,
+            patch("app.services.ai._genai_types", return_value=genai_types),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "primary-model"),
+            patch("app.services.ai.time.monotonic", return_value=100.0),
+        ):
+            result = _generate("Translate hello", timeout_budget_ms=10_000)
+
+        self.assertIs(result, response)
+        get_client.assert_called_once_with()
+        request_config = client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(request_config.response_mime_type, "application/json")
+        self.assertFalse(hasattr(request_config, "http_options"))
+
+    def test_quick_translation_requests_only_the_translation(self):
+        from app.services.ai import translate_text
+
+        with patch(
+            "app.services.ai._generate",
+            return_value=Mock(text="Necesito un taxi"),
+        ) as generate:
+            result = translate_text("I need a taxi", "English", "Spanish", quick_mode=True)
+
+        prompt = generate.call_args.args[0]
+        self.assertIn("Return only the translation", prompt)
+        self.assertEqual(generate.call_args.kwargs["response_mime_type"], "text/plain")
+        self.assertTrue(generate.call_args.kwargs["quick_mode"])
+        self.assertEqual(result["translatedText"], "Necesito un taxi")
+        self.assertEqual(result["culturalTip"], "")
+
+    def test_quick_voice_translation_requests_natural_spoken_phrasing(self):
+        from app.services.ai import translate_text
+
+        with patch(
+            "app.services.ai._generate",
+            return_value=Mock(text="¿Dónde está la estación?"),
+        ) as generate:
+            translate_text(
+                "Where is the station?",
+                "English",
+                "Spanish",
+                "Spoken traveler conversation",
+                quick_mode=True,
+            )
+
+        self.assertIn("natural, concise spoken phrasing", generate.call_args.args[0])
+
+    def test_quick_translation_detects_source_and_uses_target_locale(self):
+        from app.services.ai import translate_text
+
+        with patch(
+            "app.services.ai._generate",
+            return_value=Mock(text="Onde fica a estação ferroviária mais próxima?"),
+        ) as generate:
+            result = translate_text("Where is the nearest train station?", "Auto-detect", "Portuguese", quick_mode=True)
+
+        prompt = generate.call_args.args[0]
+        self.assertIn("Detect the source language from the text", prompt)
+        self.assertIn("European Portuguese used in Portugal", prompt)
+        self.assertEqual(result["translatedText"], "Onde fica a estação ferroviária mais próxima?")
+
+    def test_hello_to_telugu_returns_a_natural_greeting_without_ai_call(self):
+        from app.services.ai import translate_text
+
+        with patch("app.services.ai._generate") as generate:
+            result = translate_text("hello!", "Auto-detect", "Telugu", quick_mode=True)
+
+        self.assertEqual(result["translatedText"], "నమస్కారం")
+        self.assertEqual(result["detectedLanguage"], "English")
+        self.assertEqual(result["transliteration"], "Namaskāram")
+        generate.assert_not_called()
+
+    def test_same_language_translation_returns_input_without_ai_call(self):
+        from app.services.ai import translate_text
+
+        with patch("app.services.ai._generate") as generate:
+            result = translate_text("hello", "English", "English", quick_mode=True)
+
+        self.assertEqual(result["translatedText"], "hello")
+        generate.assert_not_called()
+
+    def test_quick_translation_skips_second_model_after_timeout(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("504 DEADLINE_EXCEEDED")
+        provider_error.code = 504
+        client = Mock()
+        client.models.generate_content.side_effect = provider_error
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "took too long"):
+                _generate("Translate hello", timeout_budget_ms=10_000, quick_mode=True)
+
+        client.models.generate_content.assert_called_once()
+
+    def test_quick_translation_can_run_only_the_fallback_model_after_memory_miss(self):
+        from app.services.ai import _generate
+
+        response = Mock(text="नज़दीकी स्टेशन कहाँ है?")
+        client = Mock()
+        client.models.generate_content.return_value = response
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types"),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+        ):
+            result = _generate(
+                "Translate the sentence",
+                response_mime_type="text/plain",
+                timeout_budget_ms=10_000,
+                quick_mode=True,
+                fallback_only=True,
+            )
+
+        self.assertIs(result, response)
+        self.assertEqual(
+            [call.kwargs["model"] for call in client.models.generate_content.call_args_list],
+            ["fallback-model"],
+        )
 
     def test_translation_falls_back_when_primary_model_is_overloaded(self):
         from app.services.ai import _generate
@@ -210,6 +384,32 @@ class APIContractTests(unittest.TestCase):
             ["primary-model", "fallback-model"],
         )
 
+    def test_translation_tries_fallback_after_primary_bad_request(self):
+        from app.services.ai import _generate
+
+        provider_error = RuntimeError("400 INVALID_ARGUMENT")
+        provider_error.code = 400
+        response = Mock(text='{"translatedText":"Hola"}')
+        client = Mock()
+        client.models.generate_content.side_effect = [provider_error, response]
+        types = Mock()
+        types.GenerateContentConfig.side_effect = lambda **kwargs: SimpleNamespace(**kwargs)
+
+        with (
+            patch("app.services.ai._client", return_value=client),
+            patch("app.services.ai._genai_types", return_value=types),
+            patch("app.services.ai.settings.gemini_primary_model", "primary-model"),
+            patch("app.services.ai.settings.gemini_fallback_model", "fallback-model"),
+            patch("app.services.ai.time.monotonic", return_value=0.0),
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            result = _generate("Translate hello", timeout_budget_ms=10_000)
+
+        self.assertIs(result, response)
+        calls = client.models.generate_content.call_args_list
+        self.assertEqual([call.kwargs["model"] for call in calls], ["primary-model", "fallback-model"])
+        self.assertTrue(all(not hasattr(call.kwargs["config"], "http_options") for call in calls))
+
     def test_translation_fallbacks_share_the_configured_timeout_budget(self):
         from app.services.ai import _generate
 
@@ -278,6 +478,207 @@ class APIContractTests(unittest.TestCase):
             "The translation service is temporarily unavailable. Please try again shortly.",
         )
         self.assertNotIn("DEADLINE_EXCEEDED", response.text)
+
+    def test_quick_translation_uses_mymemory_before_gemini(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch("app.routers.translation.translate_text") as translate,
+            patch(
+                "app.routers.translation.translate_text_with_mymemory",
+                return_value={
+                    "translatedText": "స్టేషన్ ఎక్కడ ఉంది?",
+                    "detectedLanguage": "English",
+                    "transliteration": "",
+                    "culturalTip": "",
+                },
+            ) as fallback,
+        ):
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Where is the station?",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                    "mode": "quick",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["translatedText"], "స్టేషన్ ఎక్కడ ఉంది?")
+        translate.assert_not_called()
+        fallback.assert_called_once_with("Where is the station?", "English", "Telugu")
+
+    def test_voice_translation_uses_fast_mode_when_mymemory_misses(self):
+        self.assertEqual(self.register().status_code, 201)
+        with (
+            patch(
+                "app.routers.translation.translate_text",
+                return_value={
+                    "translatedText": "స్టేషన్ ఎక్కడ ఉంది?",
+                    "detectedLanguage": "English",
+                    "transliteration": "",
+                    "culturalTip": "",
+                },
+            ) as translate,
+            patch("app.routers.translation.translate_text_with_mymemory", return_value=None),
+        ):
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Where is the station?",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                    "mode": "voice",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["translatedText"], "స్టేషన్ ఎక్కడ ఉంది?")
+        translate.assert_called_once()
+        self.assertEqual(translate.call_args.args[3], "Spoken traveler conversation")
+        self.assertEqual(translate.call_args.kwargs["timeout_budget_ms"], 10_000)
+        self.assertTrue(translate.call_args.kwargs["quick_mode"])
+
+    def test_quick_translation_uses_native_greeting_for_hello(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch("app.services.ai._generate") as generate:
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "hello",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                    "mode": "quick",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["translatedText"], "నమస్కారం")
+        generate.assert_not_called()
+
+    def test_seeded_travel_phrase_translates_without_waiting_for_ai(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch("app.services.ai._generate") as generate:
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Could we have the bill, please?",
+                    "sourceLang": "English",
+                    "targetLang": "Telugu",
+                    "mode": "text",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["translatedText"], "దయచేసి బిల్లు ఇస్తారా?")
+        self.assertEqual(response.json()["transliteration"], "Dayachesi billu istara?")
+        generate.assert_not_called()
+
+    def test_quick_translation_retries_fallback_model_after_memory_miss(self):
+        self.assertEqual(self.register().status_code, 201)
+        result = {
+            "translatedText": "नज़दीकी स्टेशन कहाँ है?",
+            "detectedLanguage": "English",
+            "transliteration": "",
+            "culturalTip": "",
+        }
+        with (
+            patch(
+                "app.routers.translation.translate_text",
+                side_effect=[RuntimeError("primary timed out"), result],
+            ) as translate,
+            patch("app.routers.translation.translate_text_with_mymemory", return_value=None),
+        ):
+            response = self.client.post(
+                "/api/translate",
+                json={
+                    "text": "Where is the nearest station?",
+                    "sourceLang": "English",
+                    "targetLang": "Hindi",
+                    "mode": "quick",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["translatedText"], "नज़दीकी स्टेशन कहाँ है?")
+        self.assertEqual(translate.call_count, 2)
+        self.assertTrue(translate.call_args_list[1].kwargs["fallback_only"])
+
+    def test_mymemory_quick_translation_uses_selected_language_pair(self):
+        from app.services.ai import translate_text_with_mymemory
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = (
+            b'{"responseStatus":200,"responseData":{"translatedText":"Hola &amp; amigo"}}'
+        )
+        with patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen:
+            result = translate_text_with_mymemory("Hello, friend", "English", "Spanish")
+
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["langpair"], ["en|es"])
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 1.5)
+        self.assertEqual(result["translatedText"], "Hola & amigo")
+
+    def test_mymemory_uses_chinese_regional_language_code(self):
+        from app.services.ai import translate_text_with_mymemory
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = (
+            b'{"responseStatus":200,"responseData":{"translatedText":"\xe4\xbd\xa0\xe5\xa5\xbd"}}'
+        )
+        with patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen:
+            result = translate_text_with_mymemory("Hello", "English", "Chinese")
+
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["langpair"], ["en|zh-CN"])
+        self.assertEqual(result["translatedText"], "你好")
+
+    def test_mymemory_uses_portugal_portuguese_and_rejects_wrong_script(self):
+        from app.services.ai import translate_text_with_mymemory
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = (
+            b'{"responseStatus":200,"responseData":{"translatedText":"Bharthana Ka time"}}'
+        )
+        with (
+            patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen,
+            self.assertLogs("app.services.ai", level="WARNING"),
+        ):
+            result = translate_text_with_mymemory(
+                "Where is the nearest train station?",
+                "English",
+                "Hindi",
+            )
+
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["langpair"], ["en|hi"])
+        self.assertIsNone(result)
+
+    def test_mymemory_uses_portuguese_regional_code(self):
+        from app.services.ai import translate_text_with_mymemory
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = (
+            b'{"responseStatus":200,"responseData":{"translatedText":"Onde fica a esta\xc3\xa7\xc3\xa3o?"}}'
+        )
+        with patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen:
+            result = translate_text_with_mymemory("Where is the station?", "English", "Portuguese")
+
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["langpair"], ["en|pt-PT"])
+        self.assertIn("Onde fica", result["translatedText"])
 
     def test_unexpected_exceptions_are_logged_without_exposing_details_to_client(self):
         secret_like_value = "mysql://dbuser:dbpassword@db.example.test/traveltalk"
@@ -819,6 +1220,25 @@ class APIContractTests(unittest.TestCase):
             self.assertEqual(cached_response.json()["audioBase64"], audio_base64)
             synthesize.assert_called_once()
 
+    def test_speech_synthesis_uses_fast_external_audio_provider_first(self):
+        from app.services.ai import synthesize_speech
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b"audio"
+        with (
+            patch("app.services.ai.urllib.request.urlopen", return_value=response) as urlopen,
+            patch("app.services.ai._client") as gemini_client,
+        ):
+            audio, mime_type = synthesize_speech("దయచేసి బిల్లు ఇస్తారా?", "Telugu")
+
+        self.assertEqual(audio, base64.b64encode(b"audio").decode("ascii"))
+        self.assertEqual(mime_type, "audio/mpeg")
+        self.assertIn("translate_tts", urlopen.call_args.args[0].full_url)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
+        gemini_client.assert_not_called()
+
     def test_preferred_language_is_optional_until_selected_and_persists(self):
         registration = self.register()
         self.assertEqual(registration.status_code, 201, registration.text)
@@ -842,6 +1262,26 @@ class APIContractTests(unittest.TestCase):
             json={"preferredLanguage": "invalid"},
         )
         self.assertEqual(invalid_selection.status_code, 400)
+
+    def test_onboarding_saves_both_travel_languages_to_profile_and_preferences(self):
+        self.assertEqual(self.register().status_code, 201)
+        response = self.client.patch(
+            "/api/profile",
+            json={
+                "preferredLanguage": "mr",
+                "preferredSourceLang": "English",
+                "preferredTargetLang": "Marathi",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["user"]["preferredSourceLang"], "English")
+        self.assertEqual(response.json()["user"]["preferredTargetLang"], "Marathi")
+        self.assertEqual(self.client.get("/api/auth/me").json()["user"]["preferredTargetLang"], "Marathi")
+        preferences = self.client.get("/api/preferences")
+        self.assertEqual(preferences.status_code, 200, preferences.text)
+        self.assertEqual(preferences.json()["preferredSourceLang"], "English")
+        self.assertEqual(preferences.json()["preferredTargetLang"], "Marathi")
 
     def test_preferred_target_language_updates_saved_language_code(self):
         self.assertEqual(self.register().status_code, 201)

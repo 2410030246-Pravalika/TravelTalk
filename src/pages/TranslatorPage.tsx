@@ -7,7 +7,7 @@ import {
   Loader2,
   X,
 } from '../components/icons.tsx';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { AppShell } from '../components/AppShell.tsx';
 import { AudioPlayButton } from '../components/AudioPlayButton.tsx';
@@ -45,14 +45,34 @@ export function TranslatorPage() {
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const translationRequestRef = useRef<AbortController | null>(null);
+
+  const cancelPendingTranslation = () => {
+    translationRequestRef.current?.abort();
+    translationRequestRef.current = null;
+    setLoading(false);
+  };
+
+  const clearTranslationResult = () => {
+    setTranslatedText('');
+    setDetectedLanguage('');
+    setTransliteration('');
+    setCulturalTip('');
+    setError('');
+    setSaved(false);
+  };
 
   useEffect(() => {
     return () => {
+      translationRequestRef.current?.abort();
+      translationRequestRef.current = null;
       stopSpeaking();
     };
   }, []);
 
   const handleSwap = () => {
+    cancelPendingTranslation();
+    setError('');
     if (sourceLang === 'Auto-detect') {
       if (detectedLanguage && detectedLanguage !== targetLang) {
         setSourceLang(targetLang);
@@ -77,14 +97,17 @@ export function TranslatorPage() {
   };
 
   const handleClear = () => {
+    cancelPendingTranslation();
     setInputText('');
-    setTranslatedText('');
-    setDetectedLanguage('');
-    setTransliteration('');
-    setCulturalTip('');
-    setError('');
-    setSaved(false);
+    clearTranslationResult();
     stopSpeaking();
+  };
+
+  const handleLanguageChange = (language: string, isSource: boolean) => {
+    cancelPendingTranslation();
+    if (isSource) setSourceLang(language);
+    else setTargetLang(language);
+    clearTranslationResult();
   };
 
   const runTranslation = async () => {
@@ -96,6 +119,9 @@ export function TranslatorPage() {
       return;
     }
 
+    translationRequestRef.current?.abort();
+    const request = new AbortController();
+    translationRequestRef.current = request;
     setLoading(true);
     try {
       const res = await apiFetch<{
@@ -109,21 +135,27 @@ export function TranslatorPage() {
           text: trimmed,
           sourceLang,
           targetLang,
-          mode: 'text',
+          mode: 'quick',
         }),
+        signal: request.signal,
       });
+      if (request.signal.aborted) return;
       setTranslatedText(res.translatedText);
       setDetectedLanguage(res.detectedLanguage);
       setTransliteration(res.transliteration);
       setCulturalTip(res.culturalTip);
     } catch (err: unknown) {
+      if (request.signal.aborted) return;
       setError(
         err instanceof Error
           ? err.message
           : 'Unable to complete translation right now. Please check your connection.'
       );
     } finally {
-      setLoading(false);
+      if (translationRequestRef.current === request) {
+        translationRequestRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -195,7 +227,7 @@ export function TranslatorPage() {
               <LanguageSelect
                 id="translator-source"
                 value={sourceLang}
-                onChange={setSourceLang}
+                onChange={(language) => handleLanguageChange(language, true)}
                 includeAutoDetect
               />
             </div>
@@ -214,7 +246,7 @@ export function TranslatorPage() {
               <LanguageSelect
                 id="translator-target"
                 value={targetLang}
-                onChange={setTargetLang}
+                onChange={(language) => handleLanguageChange(language, false)}
               />
             </div>
           </div>
@@ -250,7 +282,9 @@ export function TranslatorPage() {
                   value={inputText}
                   onChange={(e) => {
                     if (e.target.value.length <= MAX_CHARS) {
+                      cancelPendingTranslation();
                       setInputText(e.target.value);
+                      clearTranslationResult();
                     }
                   }}
                   onKeyDown={handleKeyDown}
@@ -313,7 +347,7 @@ export function TranslatorPage() {
                   </div>
                 ) : (
                   <p className="py-10 text-sm text-[#777B78]">
-                    Your translation and pronunciation guide will appear here.
+                    Your translation will appear here.
                   </p>
                 )}
               </div>

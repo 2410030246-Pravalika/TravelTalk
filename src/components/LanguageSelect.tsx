@@ -6,6 +6,7 @@ interface LanguageSelectProps {
   value: string;
   onChange: (value: string) => void;
   includeAutoDetect?: boolean;
+  placeholder?: string;
   className?: string;
 }
 
@@ -15,6 +16,7 @@ export function LanguageSelect({
   value,
   onChange,
   includeAutoDetect = false,
+  placeholder,
   className = '',
 }: LanguageSelectProps) {
   const indianLangs = SUPPORTED_LANGUAGES.filter((l) => l.group === 'Indian & Regional');
@@ -33,6 +35,7 @@ export function LanguageSelect({
         onChange={(e) => onChange(e.target.value)}
         className="w-full min-h-[42px] rounded-xl border border-[#173F35]/15 bg-white px-3.5 py-2 text-sm font-medium text-[#102D27] transition-colors hover:border-[#173F35]/35 focus:border-[#173F35] focus:outline-none"
       >
+        {placeholder && <option value="">{placeholder}</option>}
         {includeAutoDetect && <option value="Auto-detect">Auto-detect language</option>}
         <optgroup label="Indian & Regional Languages">
           {indianLangs.map((lang) => (
